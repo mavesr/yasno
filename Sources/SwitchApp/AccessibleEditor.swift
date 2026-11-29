@@ -153,7 +153,7 @@ struct AccessibleEditor {
         guard typingApplication()?.processIdentifier == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         // No field can be inspected: the application stands in for its focused field.
-        if blind || showsRemoteScreen(pid: pid) { return AccessibleEditor(element: app, pid: pid) }
+        if blind || pressesKeys(pid: pid) { return AccessibleEditor(element: app, pid: pid) }
         AXUIElementSetMessagingTimeout(app, 0.12)
         func focusedElement(of root: AXUIElement) -> AXUIElement? {
             var raw: CFTypeRef?
@@ -196,6 +196,28 @@ struct AccessibleEditor {
     }
 
     var showsRemoteScreen: Bool { Self.showsRemoteScreen(pid: pid) }
+
+    /// Terminals draw their text themselves. Herdr shows Accessibility only its window, with no
+    /// text and no caret, so a word typed there was never corrected; in the others a shell or
+    /// a full-screen program owns the line, and an AX edit of it cannot work. Like Screen
+    /// Sharing, the word is erased and pressed again with the keys of the layout it belongs to:
+    /// a terminal that reads keys, not the text of an event, still gets the right letters.
+    static let terminalBundleIDs: Set<String> = [
+        "dev.herdr.app", "com.mitchellh.ghostty", "org.alacritty", "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm", "dev.warp.Warp-Stable", "com.apple.Terminal", "com.googlecode.iterm2"
+    ]
+
+    static func isTerminal(bundleID: String?) -> Bool { terminalBundleIDs.contains(bundleID ?? "") }
+
+    static func isTerminal(pid: pid_t) -> Bool {
+        isTerminal(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+    }
+
+    /// Nothing can be read here: the word is erased by count and pressed again with the keys of
+    /// the target layout, selected first.
+    static func pressesKeys(pid: pid_t) -> Bool { showsRemoteScreen(pid: pid) || isTerminal(pid: pid) }
+
+    var pressesKeys: Bool { Self.pressesKeys(pid: pid) }
 
     /// Open and Save panels run in an AppKit service. Their fields appear in the host
     /// application's AX tree, but keys posted to the host never reach them.
@@ -249,7 +271,7 @@ struct AccessibleEditor {
     /// holds only zero-width placeholders, never the text, so it can be edited only with
     /// keystrokes. Its frame carries a known class, recognised without waiting for a caret.
     var isCanvasTypingTarget: Bool {
-        if Self.blind || showsRemoteScreen { return true }
+        if Self.blind || pressesKeys { return true }
         guard exposesNoText else { return false }
         var current = element
         for _ in 0..<3 {

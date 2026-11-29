@@ -423,6 +423,9 @@ final class AppModel: ObservableObject {
             return
         }
         guard whileTyping else { correct(token, whileTyping: false); return }
+        // A terminal does not say when it asks for a password (sudo, ssh): a word is corrected
+        // there only once Space ends it, never while it is typed.
+        guard !AccessibleEditor.isTerminal(pid: token.pid) else { return }
         // Typing pauses are frequent and almost always negative, so check before
         // gating: a negative result never holds input. A key typed meanwhile changes
         // the revision, beginGate refuses, and the next pause retries.
@@ -614,7 +617,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard let edit = Self.keystrokeEdit(for: token, suggestion: suggestion, source: source,
-                                            blind: AccessibleEditor.blind || editor.showsRemoteScreen),
+                                            blind: AccessibleEditor.blind || editor.pressesKeys),
               monitor.revision == token.revision, !IsSecureEventInputEnabled(),
               monitor.commitGate(revision: token.revision) else {
             Diagnostics.note("skipped", Self.diagnostic(token, live: whileTyping, [
@@ -622,11 +625,12 @@ final class AppModel: ObservableObject {
                 "replacement": suggestion.replacement, "target": suggestion.target.id]))
             return
         }
-        let typed = editor.showsRemoteScreen ? typeOnRemoteScreen(edit, in: suggestion.target) : KeyboardMonitor.typeKeystrokes(edit)
+        let typed = editor.pressesKeys ? typeOnRemoteScreen(edit, in: suggestion.target) : KeyboardMonitor.typeKeystrokes(edit)
         let result: AccessibleEditor.EditResult = typed ? .success : .failed
         Diagnostics.note("edit", Self.diagnostic(token, live: whileTyping, [
             "result": String(describing: result), "edit": "keystrokes", "replacement": suggestion.replacement,
-            "target": suggestion.target.id, "remote_screen": editor.showsRemoteScreen]))
+            "target": suggestion.target.id, "remote_screen": editor.showsRemoteScreen,
+            "terminal": AccessibleEditor.isTerminal(pid: editor.pid)]))
         DispatchQueue.main.async {
             self.handle(result, editor: editor, range: CFRange(), caret: CFRange(), original: token.text,
                         replacement: suggestion.replacement, sourceID: source.id, target: suggestion.target,
@@ -721,7 +725,7 @@ final class AppModel: ObservableObject {
         func type(_ edit: KeystrokeEdit?, in layout: KeyboardLayout) -> Bool {
             guard let edit, monitor.revision == revision, !IsSecureEventInputEnabled(),
                   monitor.commitGate(revision: revision) else { return false }
-            return editor.showsRemoteScreen ? typeOnRemoteScreen(edit, in: layout) : KeyboardMonitor.typeKeystrokes(edit)
+            return editor.pressesKeys ? typeOnRemoteScreen(edit, in: layout) : KeyboardMonitor.typeKeystrokes(edit)
         }
         if let receipt, let keystrokes = receipt.keystrokes, CFEqual(receipt.editor.element, editor.element),
            expectedToken.map({ $0.pid == editor.pid && [receipt.original, receipt.replacement].contains($0.text) })

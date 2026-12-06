@@ -236,7 +236,9 @@ fn native_spelling_cannot_override_explicit_foreign_choice() {
         let r = f.d.suggest_completed(input, source, &all, q().preferring(&target.id), true).unwrap();
         assert_eq!((r.replacement.as_str(), r.target.id.as_str()), (expected, target.id.as_str()), "{input}");
     }
-    assert!(f.d.suggest_completed("фищму", &f.ru, &all, q(), true).is_none());
+    // The app remembers Cyrillic layouts only, so a Latin word cannot wait for a preference:
+    // a common one (above) is likelier than a slip in a rarer native word (фирму).
+    assert_eq!(f.d.suggest_completed("фищму", &f.ru, &all, q().preferring(&f.ru.id), true).unwrap().replacement, "above");
 }
 
 #[test]

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use crate::chars::{self, count, is_letter, is_uppercase, is_whitespace, letters};
-use crate::detector::{Detector, Query, Suggestion};
+use crate::detector::{self, Detector, Query, Suggestion};
+use crate::file_name;
 use crate::geometry;
 use crate::language::Language;
 use crate::layout::KeyboardLayout;
@@ -13,6 +14,26 @@ use crate::word_text::{self, canonical, core_and_suffix, is_apostrophe};
 /// How much likelier the best of several close words must be. Chosen on the
 /// scenario suite: lower values fix more slips but start changing intended words.
 pub const AMBIGUITY_MARGIN: f64 = 30.0;
+
+/// How much likelier a word typed in the wrong layout is than one particular slip in a
+/// word of the same frequency: a slip is one of some fifty a word can suffer. Inside a
+/// sentence of the typed language the wrong layout is less likely.
+pub const LAYOUT_OVER_SLIP: f64 = 20.0;
+pub const LAYOUT_OVER_SLIP_IN_SENTENCE: f64 = 4.0;
+/// The same for a word of the other Cyrillic layout inside a sentence that is clearly in
+/// the language of the typed one: there нічего is нічого far more often than ничего.
+pub const OTHER_CYRILLIC_OVER_SLIP_IN_SENTENCE: f64 = 0.02;
+/// While the word is typed it may still grow in many ways, and switching a native word in
+/// the middle is worse than waiting for its end: only a clear case switches early.
+pub const LAYOUT_OVER_SLIP_WHILE_TYPING: f64 = 0.2;
+/// How much likelier than the other layout's word the slip must be to be corrected.
+pub const SLIP_OVER_LAYOUT_TO_RESPELL: f64 = 5.0;
+/// From this length on a word typed in the wrong layout may also have a key from across
+/// the keyboard in it. Chosen on the scenario suite.
+pub const LONG_WORD: usize = 7;
+/// The least likely slip that comes naturally: a neighbouring key, a swap, a doubled or
+/// a missed letter. A key from across the keyboard is below it.
+pub const NATURAL_SLIP: f64 = 0.4;
 
 const COMMON_MISSPELLINGS: [(&str, &str); 19] = [
     ("recieve", "receive"), ("recieved", "received"), ("recieving", "receiving"),
@@ -28,14 +49,13 @@ const COGNATE_LETTERS: [(char, char); 9] = [
     ('ь', '\''), ('ъ', '\''), ('ы', 'и'), ('и', 'і'), ('э', 'е'), ('е', 'є'), ('ё', 'е'), ('г', 'ґ'), ('ї', 'і'),
 ];
 
-fn alphabet(languages: &[Language]) -> &'static str {
-    const LATIN: &str = "abcdefghijklmnopqrstuvwxyzäöüß";
-    if languages.len() != 1 { return LATIN; }
+pub(crate) fn alphabet(languages: &[Language]) -> &'static str {
+    if languages.len() != 1 { return "abcdefghijklmnopqrstuvwxyzäöüß'"; }
     match languages[0] {
         Language::Russian => "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
         Language::Ukrainian => "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'",
-        Language::English => "abcdefghijklmnopqrstuvwxyz",
-        Language::German => LATIN,
+        Language::English => "abcdefghijklmnopqrstuvwxyz'",
+        Language::German => "abcdefghijklmnopqrstuvwxyzäöüß",
     }
 }
 
@@ -44,12 +64,16 @@ struct Candidate<'a> {
     text: String,
     target: &'a KeyboardLayout,
     rank: u32,
+    /// The typed text as the target layout renders it, as typed and ready to compare.
+    rendered: String,
     typed: String,
+    prior: f64,
 }
 
 impl Candidate<'_> {
-    /// Frequency (Zipf: 1/rank) times how likely this slip is on the keyboard.
-    fn weight(&self) -> f64 { slip_likelihood(&self.typed, &self.text, self.target) / self.rank as f64 }
+    /// Frequency (Zipf: 1/rank) times how likely this slip is on the keyboard. A slip
+    /// in a word typed in the wrong layout needs both mistakes at once.
+    fn weight(&self) -> f64 { slip_likelihood(&self.typed, &self.text, self.target) / self.rank as f64 * self.prior }
 }
 
 /// Swift `max(by:)`: the first of equally large elements.
@@ -67,30 +91,84 @@ impl Detector {
     pub fn suggest_completed<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
                                  q: Query, correct_spelling: bool) -> Option<Suggestion<'a>> {
         if let Some(layout) = self.suggest(word, source, layouts, q) {
-            if correct_spelling && self.has_native_spelling_alternative(word, source, &layout.replacement, u32::MAX) {
-                // Text alone cannot distinguish a native typo from a valid foreign word.
-                // Context wins; an explicit target preference can resolve a tie.
-                let contextual = self.context_preference(q.context, &[source, layout.target]);
-                if contextual.as_deref() == Some(layout.target.id.as_str())
-                    || (contextual.is_none() && q.preferred == Some(layout.target.id.as_str())) { return Some(layout); }
-                if contextual.as_deref() == Some(source.id.as_str()) {
-                    return self.suggest_spelling(word, source, &[source], q.preferring(&source.id));
-                }
-                return None;
+            // The user's own word is what they meant.
+            if !correct_spelling || layout.score >= detector::EXCEPTION_SCORE { return Some(layout); }
+            // Capitals are typed on purpose and never respelled: ТАЕ is NFT, not a slip in ТАК.
+            let word_letters = letters(word);
+            if count(&word_letters) > 1 && word_letters == word_letters.to_uppercase() { return Some(layout); }
+            // The two Cyrillic layouts share most keys, and three letters typed in the other
+            // one are next to many words here: єто is это, whatever хто is.
+            let cross_script = source.is_cyrillic() != layout.target.is_cyrillic();
+            let slip = self.native_slip_weight(word, source, &layout.replacement, if cross_script { 2 } else { 4 });
+            if slip <= 0.0 { return Some(layout); }
+            // The text is a word of another layout and one slip away from a native word.
+            // The sentence so far decides, then the layout the user chose last.
+            let contextual = self.context_preference(q.context, &[source, layout.target]);
+            if contextual.as_deref() == Some(layout.target.id.as_str())
+                || (contextual.is_none() && q.preferred == Some(layout.target.id.as_str())) { return Some(layout); }
+            let in_source = contextual.as_deref() == Some(source.id.as_str());
+            let native = || self.suggest_spelling(word, source, &[source], q.preferring(&source.id));
+            // An address or a file name is a pattern, not a word with a frequency: a bare
+            // name.tld next to a native word (олюди: люди, not jk.ls) is the slip.
+            if layout.score >= detector::PATTERN_SCORE {
+                return if Self::is_explicit_address(&layout.replacement) || file_name::recognizes(&layout.replacement) {
+                    Some(layout)
+                } else { native() };
             }
-            return Some(layout);
+            // The likelier reading wins. A listed Latin term is written inside a Cyrillic
+            // sentence as readily as at its start (скинь мне pdf); other Latin words less so,
+            // and a Cyrillic word inside a Latin sentence is rare.
+            let mut in_sentence = if !source.is_cyrillic() { 1.0 }
+                else if self.is_authored(&layout) { LAYOUT_OVER_SLIP } else { LAYOUT_OVER_SLIP_IN_SENTENCE };
+            if !cross_script {
+                // Russian typed on the Ukrainian layout looks almost right (спасібо, билі, єтот).
+                // Inside a sentence of the typed language a word both spell alike belongs to
+                // the sentence: люді there is люди with a slip.
+                if in_source && self.is_listed(&layout, &source.languages) { return native(); }
+                in_sentence = OTHER_CYRILLIC_OVER_SLIP_IN_SENTENCE;
+            }
+            let weight = self.layout_frequency(&layout) * if in_source { in_sentence } else { LAYOUT_OVER_SLIP };
+            if weight >= slip { return Some(layout); }
+            // Outside a sentence of the typed language a close call is left as typed.
+            return if in_source || slip >= weight * SLIP_OVER_LAYOUT_TO_RESPELL { native() } else { None };
         }
         if !correct_spelling { return None; }
         self.suggest_spelling(word, source, layouts, q)
     }
 
-    pub(crate) fn has_native_spelling_alternative(&self, word: &str, source: &KeyboardLayout, replacement: &str, max_rank: u32) -> bool {
+    /// The relative frequency of the word a layout suggestion stands for (Zipf: 1/rank).
+    pub(crate) fn frequency(suggestion: &Suggestion) -> f64 { 10f64.powf(suggestion.score) / 50_001.0 }
+
+    /// The same for a finished word. One the frequency list lacks, which only the spelling
+    /// service knows or the compound rule accepts, is rarer than any listed word.
+    pub(crate) fn layout_frequency(&self, suggestion: &Suggestion) -> f64 {
+        if suggestion.score < detector::TERM_SCORE && !self.is_listed(suggestion, &suggestion.target.languages) { 1e-6 }
+        else { Self::frequency(suggestion) }
+    }
+
+    /// The likeliest native word one slip away from `word`, as its frequency times the
+    /// likelihood of that slip; 0 when there is none. Two or three letters are next to
+    /// too many words to count a key from across the keyboard.
+    pub(crate) fn native_slip_weight(&self, word: &str, source: &KeyboardLayout, replacement: &str, shortest: usize) -> f64 {
+        let Some(core) = self.slip_core(word, source, replacement, shortest) else { return 0.0 };
+        let floor = if count(&core) < 4 { NATURAL_SLIP } else { 0.0 };
+        let mut best = 0.0f64;
+        self.visit_spelling_neighbors(&core, &source.languages, &mut |text, rank| {
+            let slip = slip_likelihood(&core, text, source);
+            if slip >= floor { best = best.max(slip / rank as f64); }
+            false
+        });
+        best
+    }
+
+    /// The typed word, ready for a neighbour search, when it can be a slip in a native word.
+    fn slip_core(&self, word: &str, source: &KeyboardLayout, replacement: &str, shortest: usize) -> Option<String> {
         let (core, suffix) = core_and_suffix(word);
         // A symbol at the end may encode a letter, e.g. lzre. → дякую.
-        if !(suffix.is_empty() || replacement.ends_with(suffix)) { return false; }
-        if !(4..=32).contains(&count(core)) || !word_text::is_orthographic_word(core)
-            || self.rank(core, &source.languages).is_some() { return false; }
-        self.has_spelling_neighbor(&canonical(&core.to_lowercase()), &source.languages, max_rank)
+        if !(suffix.is_empty() || replacement.ends_with(suffix)) { return None; }
+        if !(shortest..=32).contains(&count(core)) || !word_text::is_orthographic_word(core)
+            || self.rank(core, &source.languages).is_some() { return None; }
+        Some(canonical(&core.to_lowercase()))
     }
 
     pub fn may_suggest_completed(&self, word: &str, source: &KeyboardLayout, layouts: &[&KeyboardLayout],
@@ -119,7 +197,7 @@ impl Detector {
             || !core.chars().all(|c| is_letter(c) || ",.;:'[]\\`".contains(c))
             || core_letters == core_letters.to_uppercase()
             || core_letters.chars().skip(1).any(is_uppercase)
-            || web_address::recognizes(word) { return None; }
+            || web_address::recognizes(word) || file_name::recognizes(raw_core) { return None; }
         // Frequency corpora contain a few well-known misspellings.
         let lower_core = core.to_lowercase();
         if let Some(&(_, correction)) = COMMON_MISSPELLINGS.iter().find(|(w, _)| *w == lower_core) {
@@ -129,6 +207,13 @@ impl Detector {
             }
         }
         if self.rank(&core, &source.languages).is_some() { return None; }
+        // The apostrophe of a contraction is left out more often than any letter is mistyped.
+        if let Some(whole) = self.contraction(&core, &source.languages) {
+            if !q.ignored.contains(&whole) {
+                let text = if whole.starts_with("i'") || capitalized { chars::capitalize_first(&whole) } else { whole };
+                return Some(Suggestion { original: word.into(), replacement: text + suffix, target: source, score: 1.0 });
+            }
+        }
         // Valid text is never respelled: a form of another language typed with this alphabet.
         let source_cyrillic = source.is_cyrillic();
         let mut same_alphabet: Vec<Language> = layouts.iter().filter(|l| l.is_cyrillic() == source_cyrillic)
@@ -141,21 +226,30 @@ impl Detector {
             if target.id != source.id && source_cyrillic == target.is_cyrillic() { continue; }
             let rendered = if target.id == source.id { Some(core.clone()) } else { source.convert(&core, target) };
             let Some(rendered) = rendered else { continue };
-            if !(rendered.chars().all(is_letter) || (target.has_language(Language::Ukrainian) && word_text::is_orthographic_word(&rendered)))
+            // Ukrainian words and English contractions have an apostrophe inside.
+            if !(rendered.chars().all(is_letter)
+                 || ((target.has_language(Language::Ukrainian) || target.has_language(Language::English))
+                     && word_text::is_orthographic_word(&rendered)))
                 || self.rank(&rendered, &target.languages).is_some() { continue; }
             let typed = canonical(&rendered.to_lowercase());
             let neighbors = self.spelling_neighbors(&typed, &target.languages);
             // A valid word in another alphabet is a layout question, not a typo.
-            if neighbors.is_empty() || (target.id != source.id && self.lexicon.knows_any(&rendered, &target.languages)) { continue; }
+            if neighbors.is_empty() || (target.id != source.id && self.knows_form(&rendered, &target.languages)) { continue; }
+            let cross_script = source_cyrillic != target.is_cyrillic();
+            let prior = if cross_script { self.wrong_layout_prior(source, target, q.context) } else { 1.0 };
+            if prior == 0.0 { continue; }
             for (text, rank) in neighbors {
-                candidates.push(Candidate { text, target, rank, typed: typed.clone() });
+                // Two mistakes at once in a short word take a natural slip: рчеез has the keys
+                // of hxttp, which is not http with an x from across the keyboard.
+                if cross_script && core_count < LONG_WORD && slip_likelihood(&typed, &text, target) < NATURAL_SLIP { continue; }
+                candidates.push(Candidate { text, target, rank, rendered: rendered.clone(), typed: typed.clone(), prior });
             }
         }
         candidates.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| (&a.text, &a.target.id).cmp(&(&b.text, &b.target.id))));
         // Long Russian and Ukrainian inflections the 50k list lacks: accept the spelling
         // service's guess when it is the only one, one natural slip away, and lowercase.
         if candidates.is_empty() && source_cyrillic && core_count >= 6 && !capitalized
-            && !self.lexicon.knows_any(raw_core, &same_alphabet) {
+            && !self.knows_form(raw_core, &same_alphabet) {
             let typed = canonical(&raw_core.to_lowercase());
             let mut guesses: Vec<String> = source.languages.iter().flat_map(|&l| self.lexicon.one_edit_guesses(raw_core, l)).collect();
             guesses.sort();
@@ -172,7 +266,7 @@ impl Detector {
             }
         }
         let best = candidates.first()?.clone();
-        if self.lexicon.knows_any(raw_core, &same_alphabet) { return None; }
+        if self.knows_form(raw_core, &same_alphabet) { return None; }
         // Frequency is not proof of intent: another candidate means abstention unless the
         // best one is far likelier. RU/UK spellings of one word need the sentence's language.
         if let Some(rival) = first_max(candidates.iter().filter(|c| c.text != best.text)) {
@@ -187,10 +281,16 @@ impl Detector {
                 if self.context_preference(q.context, &targets).as_deref() != Some(best.target.id.as_str()) { return None; }
             }
         }
-        // A rarer word needs the spelling service to agree that it is the only close word.
+        // Three letters are as often an abbreviation no list has (ttf, rft): a slip is read
+        // into them in another layout only when the sentence so far is in its language.
+        if best.target.id != source.id && core_count < 4
+            && self.context_preference(q.context, &[source, best.target]).as_deref() != Some(best.target.id.as_str()) { return None; }
+        // A rarer word needs the spelling service to agree that it is the only close word,
+        // in the layout it was typed in or in the other one.
         if best.rank > 20_000 {
-            if !(best.rank <= 50_000 && core_count >= 6 && best.target.id == source.id
-                && source.languages.iter().any(|&l| self.lexicon.one_edit_guesses(raw_core, l) == [best.text.clone()])) { return None; }
+            let asked = if best.target.id == source.id { raw_core } else { best.rendered.as_str() };
+            if !(best.rank <= 50_000 && core_count >= 6
+                && best.target.languages.iter().any(|&l| self.lexicon.one_edit_guesses(asked, l) == [best.text.clone()])) { return None; }
         }
         // A capital inside a sentence marks a name, except for German nouns.
         if capitalized && is_inside_sentence(q.context)
@@ -215,6 +315,32 @@ impl Detector {
                           score: (50_001.0 / chosen.rank as f64).log10() })
     }
 
+    /// How much rarer a word with a slip typed in the wrong layout is than one typed in the
+    /// right one. A sentence starts in the wrong layout far more often than it goes on in it.
+    pub(crate) fn wrong_layout_prior(&self, source: &KeyboardLayout, target: &KeyboardLayout, context: &str) -> f64 {
+        if !is_inside_sentence(context) { return 0.2; }
+        match self.context_preference(context, &[source, target]) {
+            Some(id) if id == source.id => 0.0,
+            Some(id) if id == target.id => 1.0,
+            _ => 0.05,
+        }
+    }
+
+    /// The contraction that `word` is without its apostrophe (dont, youre, thats), when
+    /// exactly one place for the apostrophe gives a common one.
+    fn contraction(&self, word: &str, languages: &[Language]) -> Option<String> {
+        if !languages.contains(&Language::English) || !(3..=10).contains(&count(word)) || !word.chars().all(is_letter) { return None; }
+        let letters: Vec<char> = word.to_lowercase().chars().collect();
+        let mut found = None;
+        for index in 1..letters.len() {
+            let candidate = format!("{}'{}", letters[..index].iter().collect::<String>(), letters[index..].iter().collect::<String>());
+            if !self.rank_lowercased(&candidate, &[Language::English]).is_some_and(|r| r <= 20_000) { continue; }
+            if found.is_some() { return None; }
+            found = Some(candidate);
+        }
+        found
+    }
+
     /// The last words of the sentence are clearly more German than English.
     pub(crate) fn leans_german(&self, context: &str) -> bool {
         let start = context.char_indices().rev().find(|&(_, c)| ".!?\n".contains(c)).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
@@ -236,7 +362,12 @@ impl Detector {
         let alphabet: Vec<char> = alphabet(languages).chars().collect();
         let mut consider = |buffer: &[char]| -> bool {
             let text: String = buffer.iter().collect();
-            match self.rank_lowercased(&text, languages) { Some(r) => visit(&text, r), None => false }
+            // An abbreviation is never what a slip was meant to be: pdt is not pdf. Nor are
+            // two letters the list has as an abbreviation or an interjection (пр, шт, гы).
+            match self.rank_lowercased(&text, languages) {
+                Some(r) if !self.is_acronym(&text, languages) && (buffer.len() > 2 || r <= detector::EVERYDAY_RANK) => visit(&text, r),
+                _ => false,
+            }
         };
         let mut buffer = letters.clone();
         for index in 0..letters.len() {
@@ -262,16 +393,6 @@ impl Detector {
             }
             buffer.remove(index);
         }
-    }
-
-    fn has_spelling_neighbor(&self, word: &str, languages: &[Language], max_rank: u32) -> bool {
-        let mut found = false;
-        self.visit_spelling_neighbors(word, languages, &mut |_, rank| {
-            if rank > max_rank { return false; }
-            found = true;
-            true
-        });
-        found
     }
 
     fn spelling_neighbors(&self, word: &str, languages: &[Language]) -> HashMap<String, u32> {

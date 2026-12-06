@@ -358,9 +358,9 @@ final class AppModel: ObservableObject {
         }
         pendingTypingToken = token
         pauseTask?.cancel(); pauseTask = nil
-        // A short word is checked only by Space, which a search field never gets (Countries:
-        // гыф → usa). Once typing stops on it, it is checked as complete.
-        if (2...3).contains(token.text.count) {
+        // A short word, or one close to a native word, is checked only by Space, which a search
+        // field never gets (Countries: гыф → usa). Once typing stops on it, it is checked as complete.
+        if token.text.count >= 2 {
             let task = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pauseTask = nil

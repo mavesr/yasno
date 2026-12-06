@@ -51,7 +51,7 @@ final class AuditRegressionTests: XCTestCase {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
         XCTAssertEqual(detector.suggest("ns", source: abc, layouts: [abc, ru, uk], preferredTargetID: uk.id,
             context: "привет спасибо хорошо сегодня пожалуйста ")?.replacement, "ты")
-        for word in ["доброго", "так", "там", "не", "на", "час", "бил"] {
+        for word in ["доброго", "так", "там", "не", "на", "час", "мір"] {
             XCTAssertNotNil(detector.rank(word, languages: [.ukrainian]), word)
         }
     }
@@ -122,8 +122,9 @@ final class AuditRegressionTests: XCTestCase {
 
     func testRareNativeUkrainianWordSurvivesStrongUkrainianContext() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
-        XCTAssertNil(detector.suggest("бил", source: uk, layouts: [abc, ru, uk], context: "від ударів "))
-        XCTAssertEqual(detector.suggest("бил", source: uk, layouts: [abc, ru, uk])?.replacement, "был")
+        // мір has the keys of the Russian мир, which is thirty times as common.
+        XCTAssertNil(detector.suggest("мір", source: uk, layouts: [abc, ru, uk], context: "від цих "))
+        XCTAssertEqual(detector.suggest("мір", source: uk, layouts: [abc, ru, uk])?.replacement, "мир")
     }
 
     #if canImport(CoreGraphics)

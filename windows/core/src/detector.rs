@@ -8,11 +8,34 @@ use crate::chars::{self, count, is_letter, is_number, is_punctuation, is_upperca
 use crate::language::Language;
 use crate::layout::{KeyStroke, KeyboardLayout};
 use crate::lexicon::{Lexicon, NoLexicon};
+use crate::file_name;
+use crate::spelling;
 use crate::web_address;
 use crate::word_text::{self, canonical, core_and_suffix, is_apostrophe};
 
+/// The number of ranked words in a frequency list.
+pub(crate) const LIST_SIZE: usize = 50_000;
+
+/// A word in capitals as it would be written in a sentence: ПРИВЕТ is a word because Привет is.
+pub fn as_written(word: &str) -> String {
+    let letters: String = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.chars().count() < 2 || letters != letters.to_uppercase() || letters == letters.to_lowercase() {
+        return word.to_string();
+    }
+    let mut chars = word.chars();
+    chars.next().map_or(String::new(), |first| first.to_string() + &chars.as_str().to_lowercase())
+}
+/// The rank of the 1,000th most common word.
+pub(crate) const EVERYDAY_RANK: u32 = 1_000;
 /// The score of a dictionary word ranked within the 1,000 most common.
-fn everyday_word_score() -> f64 { (50_001.0f64 / 1_000.0).log10() }
+pub(crate) fn everyday_word_score() -> f64 { (50_001.0f64 / EVERYDAY_RANK as f64).log10() }
+/// The score of a dictionary word ranked within the 2,000 most common.
+pub(crate) fn common_word_score() -> f64 { (50_001.0f64 / 2_000.0).log10() }
+/// Dictionary words score below 4.7. A listed term with a digit, an address or a file
+/// name and the user's own exception are certain in other ways.
+pub(crate) const TERM_SCORE: f64 = 4.0;
+pub(crate) const PATTERN_SCORE: f64 = 5.0;
+pub(crate) const EXCEPTION_SCORE: f64 = 6.0;
 
 #[derive(Clone, Debug)]
 pub struct Suggestion<'a> {
@@ -49,14 +72,25 @@ impl<'q> Query<'q> {
 struct Storage {
     ranks: HashMap<Language, HashMap<String, u32>>,
     sorted_words: HashMap<Language, Vec<String>>,
+    /// The rank of each word of `sorted_words`, in the same order.
+    sorted_ranks: HashMap<Language, Vec<u32>>,
+    /// Spellings listed with capitals beyond the first letter (PDF, iPhone).
+    spellings: HashMap<Language, HashSet<String>>,
+    /// The lowercased abbreviations: words listed in capitals with a rank (pdf, рф).
+    acronyms: HashMap<Language, HashSet<String>>,
+    /// The listed terms written with a digit (mp3, sha256), lowercased.
+    terms: HashMap<Language, HashSet<String>>,
+    /// Every word the supplemental list names, lowercased.
+    authored: HashMap<Language, HashSet<String>>,
+    /// Rare forms listed after the fifty thousand words, lowercased: valid words whose keys
+    /// spell a listed word of another layout (мислі, мысли). Known, without a rank.
+    forms: HashMap<Language, HashSet<String>>,
 }
 
 static EN: &str = include_str!("../../../Sources/SwitchCore/Resources/en.txt");
 static DE: &str = include_str!("../../../Sources/SwitchCore/Resources/de.txt");
 static RU: &str = include_str!("../../../Sources/SwitchCore/Resources/ru.txt");
 static UK: &str = include_str!("../../../Sources/SwitchCore/Resources/uk.txt");
-static RU_NATIVE: &str = include_str!("../../../Sources/SwitchCore/Resources/ru-native.txt");
-static UK_NATIVE: &str = include_str!("../../../Sources/SwitchCore/Resources/uk-native.txt");
 static EN_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/en-supplemental.txt");
 static DE_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/de-supplemental.txt");
 static RU_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/ru-supplemental.txt");
@@ -69,44 +103,79 @@ fn lines(text: &str) -> impl Iterator<Item = &str> {
 fn storage() -> &'static Storage {
     static STORAGE: OnceLock<Storage> = OnceLock::new();
     STORAGE.get_or_init(|| {
-        let mut ranks = HashMap::new();
-        let mut sorted_words = HashMap::new();
+        let mut storage = Storage { ranks: HashMap::new(), sorted_words: HashMap::new(), sorted_ranks: HashMap::new(),
+            spellings: HashMap::new(), acronyms: HashMap::new(), terms: HashMap::new(), authored: HashMap::new(),
+            forms: HashMap::new() };
         for language in Language::ALL {
-            let (base, native, supplemental) = match language {
-                Language::English => (EN, None, EN_SUP),
-                Language::German => (DE, None, DE_SUP),
-                Language::Russian => (RU, Some(RU_NATIVE), RU_SUP),
-                Language::Ukrainian => (UK, Some(UK_NATIVE), UK_SUP),
+            let (base, supplemental) = match language {
+                Language::English => (EN, EN_SUP),
+                Language::German => (DE, DE_SUP),
+                Language::Russian => (RU, RU_SUP),
+                Language::Ukrainian => (UK, UK_SUP),
             };
-            let native: Option<HashSet<&str>> = native.map(|t| lines(t).collect());
             let mut words: HashMap<String, u32> = HashMap::with_capacity(60_000);
-            for (index, line) in lines(base).enumerate() {
-                let Some(raw) = line.split(' ').find(|s| !s.is_empty()) else { continue };
-                let word = raw.to_lowercase();
-                if has_native_letters(&word, language) && native.as_ref().map_or(true, |n| n.contains(word.as_str())) {
-                    words.insert(word, index as u32 + 1);
+            let (mut cased, mut capitals, mut digits, mut added, mut rare) =
+                (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
+            // The list scripts/build-dictionaries.py builds: one word on a line, the most
+            // common first. The line number is the rank. After the fifty thousandth line come
+            // rare forms, which have none. A word written with capitals beyond its first
+            // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
+            for (index, listed) in lines(base).enumerate() {
+                let word = listed.to_lowercase();
+                if !has_native_letters(&word, language) || words.contains_key(&word) { continue; }
+                if index >= LIST_SIZE { rare.insert(word); continue; }
+                if word != listed && listed.chars().skip(1).any(is_uppercase) {
+                    cased.insert(listed.to_string());
+                    if listed == listed.to_uppercase() { capitals.insert(word.clone()); }
                 }
+                words.insert(word, index as u32 + 1);
             }
-            // Small, authored additions cover everyday vocabulary missing from subtitles.
-            // A line may give a rank; "-word" drops a listed word typed mostly by accident.
-            for line in lines(supplemental) {
+            // Small, authored additions and corrections. A line may give a rank: short tech
+            // words (ios, app) must rank as common to convert from three keys. They load after
+            // the base list, so a removal applies to it. A word listed with capitals beyond its
+            // first letter is also spelled that way (PDF, РФ, iPhone). # starts a comment.
+            for line in lines(supplemental).filter(|l| !l.starts_with('#')) {
                 let mut fields = line.split(' ').filter(|s| !s.is_empty());
-                let Some(word) = fields.next() else { continue };
-                if let Some(removed) = word.strip_prefix('-') { words.remove(removed); continue; }
-                if !has_native_letters(word, language) { continue; }
-                if let Some(authored) = fields.next().and_then(|f| f.parse::<u32>().ok()) {
-                    let current = words.get(word).copied().unwrap_or(u32::MAX);
-                    words.insert(word.to_string(), current.min(authored));
+                let Some(listed) = fields.next() else { continue };
+                // "-word" drops a listed word that is mostly typed by accident in another layout.
+                if let Some(removed) = listed.strip_prefix('-') {
+                    words.remove(removed);
+                    added.remove(removed);
+                    capitals.remove(removed);
+                    cased.retain(|c: &String| c.to_lowercase() != removed);
+                    continue;
+                }
+                if !has_native_letters(listed, language) { continue; }
+                let word = listed.to_lowercase();
+                added.insert(word.clone());
+                let authored = fields.next().and_then(|f| f.parse::<u32>().ok());
+                if listed.chars().skip(1).any(is_uppercase) {
+                    cased.insert(listed.to_string());
+                    // With a rank it is an abbreviation; without one a word that is also
+                    // written in capitals (IT, OK, HTML).
+                    if authored.is_some() && listed == listed.to_uppercase() { capitals.insert(word.clone()); }
+                }
+                if word.chars().any(is_number) { digits.insert(word.clone()); }
+                if let Some(authored) = authored {
+                    let current = words.get(&word).copied().unwrap_or(u32::MAX);
+                    words.insert(word, current.min(authored));
                 } else {
-                    words.entry(word.to_string()).or_insert(10_000);
+                    words.entry(word).or_insert(10_000);
                 }
             }
+            rare.retain(|w: &String| !words.contains_key(w));
             let mut sorted: Vec<String> = words.keys().cloned().collect();
             sorted.sort_unstable();
-            sorted_words.insert(language, sorted);
-            ranks.insert(language, words);
+            storage.sorted_ranks.insert(language, sorted.iter().map(|w| words[w]).collect());
+            storage.sorted_words.insert(language, sorted);
+            storage.ranks.insert(language, words);
+            storage.spellings.insert(language, cased);
+            storage.acronyms.insert(language, capitals);
+            storage.terms.insert(language, digits);
+            storage.authored.insert(language, added);
+            storage.forms.insert(language, rare);
         }
-        Storage { ranks, sorted_words }
+        storage
     })
 }
 
@@ -150,7 +219,48 @@ impl Detector {
     pub fn vocabulary(&self, language: Language) -> &HashMap<String, u32> { &self.storage.ranks[&language] }
 
     pub fn rank(&self, word: &str, languages: &[Language]) -> Option<u32> {
-        self.rank_lowercased(&canonical(&word.to_lowercase()), languages)
+        let lower = canonical(&word.to_lowercase());
+        if let Some(rank) = self.rank_lowercased(&lower, languages) { return Some(rank); }
+        // Russian is mostly written without ё, and so are the words of its list: ёлка is елка.
+        if !languages.contains(&Language::Russian) || !lower.contains('ё') { return None; }
+        self.rank_lowercased(&lower.replace('ё', "е"), &[Language::Russian])
+    }
+
+    /// A valid word the frequency list may lack: a rare form listed after it, or one the
+    /// spelling service knows (песках, українці).
+    pub(crate) fn knows_form(&self, word: &str, languages: &[Language]) -> bool {
+        let lower = canonical(&word.to_lowercase());
+        if languages.iter().any(|l| self.storage.forms[l].contains(&lower)) { return true; }
+        // The spelling service passes any string in capitals (РЕЬД, CCCH): ask for the word as
+        // written in a sentence. It also takes the pieces around an English apostrophe as words
+        // (it'e as it + e); the frequency list has the contractions.
+        let written = as_written(word);
+        let apostrophe = word.chars().any(word_text::is_apostrophe);
+        let asked: Vec<Language> = languages.iter().copied()
+            .filter(|l| !(apostrophe && matches!(l, Language::English | Language::German))).collect();
+        self.lexicon.knows_any(&written, &asked)
+    }
+
+    /// The word is listed with exactly these capitals (PDF, iPhone).
+    pub(crate) fn is_listed_spelling(&self, word: &str, languages: &[Language]) -> bool {
+        languages.iter().any(|l| self.storage.spellings[l].contains(word))
+    }
+
+    /// An abbreviation listed in capitals; `lower` is lowercased.
+    pub(crate) fn is_acronym(&self, lower: &str, languages: &[Language]) -> bool {
+        languages.iter().any(|l| self.storage.acronyms[l].contains(lower))
+    }
+
+    /// The supplemental list names the word a layout suggestion stands for.
+    pub(crate) fn is_authored(&self, suggestion: &Suggestion) -> bool {
+        let lower = canonical(&core_and_suffix(&suggestion.replacement).0.to_lowercase());
+        suggestion.target.languages.iter().any(|l| self.storage.authored[l].contains(&lower))
+    }
+
+    /// The frequency list has the word a layout suggestion stands for.
+    pub(crate) fn is_listed(&self, suggestion: &Suggestion, languages: &[Language]) -> bool {
+        self.rank(&suggestion.replacement, languages).is_some()
+            || self.rank(core_and_suffix(&suggestion.replacement).0, languages).is_some()
     }
 
     pub(crate) fn rank_lowercased(&self, lower: &str, languages: &[Language]) -> Option<u32> {
@@ -182,6 +292,19 @@ impl Detector {
     pub fn may_suggest(&self, word: &str, source: &KeyboardLayout, layouts: &[&KeyboardLayout], ignored: &HashSet<String>) -> bool {
         layouts.iter().any(|target| target.id != source.id
             && self.suggest(word, source, layouts, Query { ignored, preferred: Some(&target.id), context: "" }).is_some())
+    }
+
+    /// The text before the word ends with a number: 5, 1,5 or 10-15.
+    pub(crate) fn follows_number(context: &str) -> bool {
+        let Some(last) = context.split(is_whitespace).rfind(|w| !w.is_empty()) else { return false };
+        last.chars().any(is_number) && !last.chars().any(is_letter)
+    }
+
+    /// The last word of the sentence so far is written in the alphabet of `layout`.
+    pub(crate) fn follows_word(layout: &KeyboardLayout, context: &str) -> bool {
+        let start = context.char_indices().rev().find(|&(_, c)| ".!?\n".contains(c)).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
+        let Some(last) = context[start..].split(is_whitespace).rfind(|w| w.chars().any(is_letter)) else { return false };
+        last.chars().any(|c| (0x400..=0x4ff).contains(&(c as u32))) == layout.is_cyrillic()
     }
 
     /// Nearby completed words resolve language ambiguity; no persistent input history.
@@ -330,17 +453,30 @@ impl Detector {
     pub(crate) fn suggest_full<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
                                    q: Query, manual: bool, live: bool) -> Option<Suggestion<'a>> {
         if q.ignored.contains(&word.to_lowercase()) { return None; }
+        if !manual {
+            if let Some(exception) = self.suggest_exception(word, source, layouts, q) { return Some(exception); }
+        }
         if self.rank(word, &source.languages).is_none() {
             if let Some(address) = self.suggest_address(word, source, layouts) {
                 if manual || !self.is_valid_native_text(word, source) { return Some(address); }
             }
+            // A file name is complete only with its extension: ашдуюзв is not file.pdf yet.
+            if !manual && !live {
+                if let Some(file) = self.suggest_file_name(word, source, layouts) {
+                    if !self.is_valid_native_text(word, source) { return Some(file); }
+                }
+            }
         }
+        if !manual && word.chars().any(is_number) { return self.suggest_term_with_digits(word, source, layouts); }
         let length = count(word);
         if !(1..=if manual { 128 } else { 64 }).contains(&length) || word.chars().any(is_number)
             || word.chars().any(|c| "@/_=".contains(c)) { return None; }
         if !manual && length == 1 { return self.suggest_single_letter(word, source, layouts, q); }
         let letters = letters(word);
         if letters.is_empty() { return None; }
+        // An initial inside a sentence in its alphabet (George W. Bush): W. is not Цю.
+        if !manual && length == 2 && word.ends_with('.') && word.chars().next().is_some_and(is_uppercase)
+            && Self::follows_word(source, q.context) { return None; }
         // Preserve valid words. For two-letter strings, a rare dictionary abbreviation
         // alone is not enough to defeat a common pronoun in context.
         let valid_languages = &source.languages;
@@ -350,14 +486,17 @@ impl Detector {
         let short = base_count == 2;
         // A recognized full word is evidence of deliberate native input, even when rare.
         if !manual { if let Some(sr) = source_rank { if sr <= 5_000 || base_count >= 4 { return None; } } }
-        // Avoid touching code identifiers and acronyms. Title case remains supported.
+        // A word right after a number is a unit of measure: 5 шт, not 5 in.
+        if !manual && source_rank.is_some() && Self::follows_number(q.context) { return None; }
+        // Avoid touching code identifiers and acronyms. Title case remains supported. A
+        // finished word in capitals may convert when it spells a dictionary word; shorter
+        // capitals, and capitals inside a word, convert only into a spelling listed with
+        // exactly these capitals (ЗВА → PDF, шЗрщту → iPhone), once the word is complete.
         let letter_count = count(&letters);
         let capitals = letter_count > 1 && letters == letters.to_uppercase();
         let capital_word = capitals && !live && letter_count >= 4;
-        if !manual {
-            if capitals && !capital_word { return None; }
-            if !capitals && letters.chars().skip(1).any(is_uppercase) { return None; }
-        }
+        let unusual_capitals = !manual && if capitals { !capital_word } else { letters.chars().skip(1).any(is_uppercase) };
+        if unusual_capitals && live { return None; }
 
         let mut candidates: Vec<Suggestion<'a>> = Vec::new();
         for &target in layouts.iter().filter(|t| t.id != source.id) {
@@ -381,25 +520,43 @@ impl Detector {
                 else if !live && source_rank.is_none() && (converted_suffix.is_empty() || typed_symbols) && count(converted_core) >= 5
                     && (converted_core.chars().all(is_letter)
                         || (target.has_language(Language::Ukrainian) && word_text::is_orthographic_word(converted_core)))
-                    && self.lexicon.knows_any(converted_core, &target.languages) {
+                    && self.knows_form(converted_core, &target.languages) {
                     // A valid form outside the frequency list: weak evidence, below any dictionary word.
                     30_000
                 } else { continue };
+            // The word the rank belongs to: le in le, (дуб) is two letters, not three.
+            let judged: &str = if typed_symbols && self.rank(&converted, &target.languages).is_none() { converted_core } else { &converted };
             if !manual {
                 let output_letters = letters_of(&converted);
                 let output_capitals = count(&output_letters) > 1 && output_letters == output_letters.to_uppercase();
-                if output_capitals && !(capital_word && dictionary_rank.is_some_and(|r| r <= 20_000)) { continue; }
-                if !output_capitals && output_letters.chars().skip(1).any(is_uppercase) { continue; }
+                let listed = self.is_listed_spelling(judged, &target.languages);
+                if unusual_capitals && !listed { continue; }
+                if output_capitals && !listed && !(capital_word && dictionary_rank.is_some_and(|r| r <= 20_000)) { continue; }
+                if !output_capitals && !listed && output_letters.chars().skip(1).any(is_uppercase) { continue; }
+                // The same keys spell a word of the typed layout (дуб, шею) or a foreign word
+                // and a punctuation mark (le, and it.): the word as typed is meant.
+                if typed_symbols && (source_rank.is_some() || self.knows_form(base_word, valid_languages)) { continue; }
+                // One letter and a mark (еж → t;) only for a letter that is a word: z^ is я,.
+                if count(judged) == 1 && !is_one_letter_word(judged, &target.languages) { continue; }
             }
             let apostrophe_word = target.has_language(Language::Ukrainian) && converted.chars().any(is_apostrophe)
                 && word_text::is_orthographic_word(&converted);
-            let max_rank = if manual || apostrophe_word { 50_000 } else if length == 2 { 2_000 } else if length == 3 { 4_000 } else { 50_000 };
+            // Marks typed with keys that are letters here (le, from дуб) are not part of the
+            // word; symbols no one types after a word (Eds^ for Увы,) are evidence for it.
+            let letter_marks = if typed_symbols && judged != converted {
+                chars::suffix(word, suffix_count).chars().filter(|&c| is_letter(c)).count()
+            } else { 0 };
+            // One such mark or an ellipsis ends a word (нуыю is "yes."). Two in a row do not.
+            if !manual && letter_marks > 1 && !(letter_marks >= 3 && converted_suffix.chars().all(|c| c == '.')) { continue; }
+            let judged_length = if letter_marks > 0 { length.min(count(judged)) } else { length };
+            let max_rank = if manual || apostrophe_word { 50_000 } else if judged_length <= 2 { 2_000 }
+                else if judged_length == 3 { 4_000 } else { 50_000 };
             if candidate_rank > max_rank { continue; }
             let score = (50_001.0 / candidate_rank as f64).log10();
             candidates.push(Suggestion { original: word.into(), replacement: converted, target, score });
         }
         // Unknown compounds are a fallback only. Only Cyrillic → Latin qualifies.
-        if candidates.is_empty() && source_rank.is_none() && !capitals && source.is_cyrillic() {
+        if candidates.is_empty() && source_rank.is_none() && !capitals && !unusual_capitals && source.is_cyrillic() {
             for &target in layouts.iter().filter(|t| t.id != source.id && !t.is_cyrillic()) {
                 let Some(converted) = source.convert(word, target) else { continue };
                 if converted == word || !self.is_common_latin_compound(&converted, &target.languages) { continue; }
@@ -407,17 +564,24 @@ impl Detector {
                                              score: (50_001.0f64 / 40_000.0).log10() });
             }
         }
-        // The spelling service knows inflections the frequency list lacks. Asked only once
-        // some conversion is on the table: it is slow.
+        // The spelling service and the rare forms after the list know inflections the
+        // frequency list lacks. Such a form stays, unless the same keys give an everyday
+        // word of the other Cyrillic layout: билі is a form of било, and far more often
+        // были typed on the Ukrainian layout.
+        let mut rare_form = false;
         if !manual && !candidates.is_empty() && source_rank.is_none() && base_count >= 4
-            && self.lexicon.knows_any(base_word, valid_languages) { return None; }
+            && self.knows_form(base_word, valid_languages) {
+            candidates.retain(|c| source.is_cyrillic() && c.target.is_cyrillic() && c.score >= everyday_word_score());
+            if candidates.is_empty() { return None; }
+            rare_form = true;
+        }
         // Between RU and UK the same keys spell both languages: a name or form missing from
         // the list stays when the sentence so far is in the source language. Not a word that
         // is one of the most common in the other language: Russian typed by habit on the
         // Ukrainian layout spells real Ukrainian words (установи → установі, версию → версію),
         // so the context looks Ukrainian, yet єтот is этот.
         if !manual && source_rank.is_none() && source.is_cyrillic() && candidates.iter().any(|c| c.target.is_cyrillic())
-            && !candidates.iter().any(|c| c.target.is_cyrillic() && c.score >= everyday_word_score()) {
+            && (rare_form || !candidates.iter().any(|c| c.target.is_cyrillic() && c.score >= everyday_word_score())) {
             let mut targets: Vec<&KeyboardLayout> = vec![source];
             targets.extend(candidates.iter().map(|c| c.target));
             if self.context_preference(q.context, &targets).as_deref() == Some(source.id.as_str()) {
@@ -432,19 +596,24 @@ impl Detector {
             let core = if last.is_some_and(|c| ".,!?;:…\"'’)]}".contains(c)) { chars::drop_last(word, 1) } else { word };
             if !live && !core.is_empty() && core != word {
                 if let Some(inner) = self.suggest_full(core, source, layouts, q, manual, false) {
-                    return Some(Suggestion { original: word.into(), replacement: inner.replacement + &word[core.len()..],
+                    // The Cyrillic layouts type the period and the comma with other keys than the
+                    // Latin ones. After a short word such a mark was typed by someone who knew the
+                    // layout: гр. and оф. are abbreviations, not uh. and ja.
+                    let mark = &word[core.len()..];
+                    if !manual && source.is_cyrillic() && !inner.target.is_cyrillic() && count(&letters_of(core)) < 4
+                        && source.convert(mark, inner.target).as_deref() != Some(mark) { return None; }
+                    return Some(Suggestion { original: word.into(), replacement: inner.replacement + mark,
                                              target: inner.target, score: inner.score });
                 }
             }
             return None;
         };
-        if !manual && source_rank.is_some() && source.is_cyrillic() {
-            let original = Suggestion { original: word.into(), replacement: word.into(), target: source, score: 0.0 };
-            let mut all = candidates.clone();
-            all.push(original);
-            let contextual = self.contextual_preference(q.context, &all);
-            if contextual.as_deref() == Some(source.id.as_str()) { return None; }
-            if base_count >= 4 && contextual.as_deref() != Some(best.target.id.as_str()) { return None; }
+        // A rare short word of the typed layout stays inside a sentence in its language,
+        // after a word in its alphabet: шт after «мне нужно пять», vs after "Real Madrid".
+        if !manual && source_rank.is_some() && Self::follows_word(source, q.context) {
+            let mut targets: Vec<&KeyboardLayout> = candidates.iter().map(|c| c.target).collect();
+            targets.push(source);
+            if self.context_preference(q.context, &targets).as_deref() == Some(source.id.as_str()) { return None; }
         }
         if !manual {
             if let (Some(sr), Some(tr)) = (source_rank, self.rank(&best.replacement, &best.target.languages)) {
@@ -484,6 +653,38 @@ impl Detector {
         Some(best)
     }
 
+    /// The user's exceptions are words they write. Text that another layout turns into one of
+    /// them with the same keys was meant as that word (ueuk → гугл, Зушефкщ → Peitaro), unless
+    /// it is itself a word of the layout it was typed in: "of" has the keys of ща.
+    fn suggest_exception<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
+                             q: Query) -> Option<Suggestion<'a>> {
+        if q.ignored.is_empty() || !(2..=64).contains(&count(word)) { return None; }
+        let mut matches: Vec<Suggestion<'a>> = Vec::new();
+        for &target in layouts.iter().filter(|t| t.id != source.id) {
+            let Some(converted) = source.convert(word, target) else { continue };
+            if converted == word { continue; }
+            let lower = canonical(&converted.to_lowercase());
+            // Also before punctuation the target layout has on these keys (ueuk^ → гугл,).
+            let core = core_and_suffix(&lower).0;
+            if !(q.ignored.contains(&lower) || (!core.is_empty() && q.ignored.contains(core))) { continue; }
+            matches.push(Suggestion { original: word.into(), replacement: converted, target, score: EXCEPTION_SCORE });
+        }
+        if matches.is_empty() { return None; }
+        let base = core_and_suffix(word).0;
+        if self.rank(word, &source.languages).is_some() || self.rank(base, &source.languages).is_some()
+            || self.knows_form(base, &source.languages) { return None; }
+        let preference = self.contextual_preference(q.context, &matches).or_else(|| q.preferred.map(String::from));
+        let index = matches.iter().position(|m| Some(&m.target.id) == preference.as_ref()).unwrap_or(0);
+        Some(matches.swap_remove(index))
+    }
+
+    /// The typed text may still grow into one of the user's exceptions.
+    fn is_exception_prefix(word: &str, ignored: &HashSet<String>) -> bool {
+        if ignored.is_empty() { return false; }
+        let lower = canonical(&word.to_lowercase());
+        ignored.iter().any(|e| count(e) > count(&lower) && e.starts_with(&lower))
+    }
+
     /// A Cyrillic word whose ю key happens to spell a domain is text, not an address.
     fn is_valid_native_text(&self, word: &str, source: &KeyboardLayout) -> bool {
         if !source.is_cyrillic() { return false; }
@@ -491,11 +692,11 @@ impl Detector {
         if count(core) < 2 || !core.chars().all(is_letter) { return false; }
         // Either Cyrillic language: a Russian word may be typed on the Ukrainian layout.
         let languages = [Language::Russian, Language::Ukrainian];
-        self.rank(core, &languages).is_some() || self.lexicon.knows_any(core, &languages)
+        self.rank(core, &languages).is_some() || self.knows_form(core, &languages)
     }
 
     /// While a word is still being typed only an unmistakable address converts.
-    fn is_explicit_address(output: &str) -> bool {
+    pub(crate) fn is_explicit_address(output: &str) -> bool {
         let lower = output.to_lowercase();
         if lower.contains("://") || lower.starts_with("www.") || lower.contains('/') { return true; }
         let host: &str = lower.split([':', '/', '?', '#']).next().unwrap_or("");
@@ -508,10 +709,119 @@ impl Detector {
         if count(word) > 512 { return None; }
         for &target in layouts.iter().filter(|t| t.id != source.id) {
             if let Some(output) = web_address::converted(word, source, target) {
-                return Some(Suggestion { original: word.into(), replacement: output, target, score: 5.0 });
+                return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE });
             }
         }
         None
+    }
+
+    /// A name with a known extension (ашдуюзва → file.pdf). With a two-letter extension the
+    /// name must be a word or carry a digit, "_" or "-": трюки has the keys of nh.rb.
+    fn suggest_file_name<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout]) -> Option<Suggestion<'a>> {
+        if count(word) > 128 { return None; }
+        for &target in layouts.iter().filter(|t| t.id != source.id) {
+            let Some(output) = file_name::converted(word, source, target) else { continue };
+            let labels: Vec<&str> = output.split('.').filter(|l| !l.is_empty()).collect();
+            if let (Some(first), Some(last)) = (labels.first(), labels.last()) {
+                if count(last) == 2 && !first.chars().any(|c| is_number(c) || c == '_' || c == '-')
+                    && self.rank(first, &target.languages).is_none() { continue; }
+            }
+            return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE });
+        }
+        None
+    }
+
+    /// Terms written with digits switch only when the supplemental list has them (mp3, b2b,
+    /// sha256). Any other text with a digit is left alone: 4л, 1с and т34 mean what they say.
+    fn suggest_term_with_digits<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout]) -> Option<Suggestion<'a>> {
+        if !(3..=32).contains(&count(word)) || word.chars().any(|c| "@/_=".contains(c)) { return None; }
+        let (core, suffix) = core_and_suffix(word);
+        if self.rank(core, &source.languages).is_some() { return None; }
+        let is_term = |text: &str, target: &KeyboardLayout| {
+            let lower = text.to_lowercase();
+            target.languages.iter().any(|l| self.storage.terms[l].contains(&lower))
+        };
+        for &target in layouts.iter().filter(|t| t.id != source.id) {
+            // The whole key sequence first (ьз3б → mp3,), then punctuation typed as itself (ьз3, → mp3,).
+            if let Some(converted) = source.convert(word, target) {
+                if converted != word && is_term(core_and_suffix(&converted).0, target) {
+                    return Some(Suggestion { original: word.into(), replacement: converted, target, score: TERM_SCORE });
+                }
+            }
+            if !suffix.is_empty() {
+                if let Some(converted) = source.convert(core, target) {
+                    if converted != core && is_term(&converted, target) {
+                        return Some(Suggestion { original: word.into(), replacement: converted + suffix, target, score: TERM_SCORE });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The rank of the most common word that starts with `prefix`. An abbreviation is never
+    /// what a slip was meant to be, so a search for one leaves them out.
+    pub(crate) fn best_rank_starting_with(&self, prefix: &str, languages: &[Language], abbreviations: bool) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        for language in languages {
+            let words = &self.storage.sorted_words[language];
+            let ranks = &self.storage.sorted_ranks[language];
+            let mut index = prefix_start(prefix, words);
+            while index < words.len() && words[index].starts_with(prefix) {
+                if best.map_or(true, |b| ranks[index] < b)
+                    && (abbreviations || !self.storage.acronyms[language].contains(&words[index])) { best = Some(ranks[index]); }
+                index += 1;
+            }
+        }
+        best
+    }
+
+    /// The likeliest native word the text typed so far starts with one slip in it: кувшы… is
+    /// кувши… (кувшин), пукт… is пут… (пути), щлюб… is люб… (люблю). Its frequency times the
+    /// likelihood of that slip; 0 when no native word starts like that.
+    pub(crate) fn native_prefix_slip_weight(&self, word: &str, source: &KeyboardLayout) -> f64 {
+        let typed = canonical(&word.to_lowercase());
+        let letters: Vec<char> = typed.chars().collect();
+        if !(4..=32).contains(&letters.len()) { return 0.0; }
+        let mut best = 0.0f64;
+        let mut consider = |text: &[char]| {
+            let prefix: String = text.iter().collect();
+            if let Some(rank) = self.best_rank_starting_with(&prefix, &source.languages, false) {
+                best = best.max(spelling::slip_likelihood(&typed, &prefix, source) / rank as f64);
+            }
+        };
+        let mut buffer = letters.clone();
+        // A stray key; the last one typed may be it.
+        for index in 0..letters.len() {
+            buffer.remove(index);
+            consider(&buffer);
+            buffer.insert(index, letters[index]);
+        }
+        for index in 0..letters.len() - 1 {
+            if letters[index] == letters[index + 1] { continue; }
+            buffer.swap(index, index + 1);
+            consider(&buffer);
+            buffer.swap(index, index + 1);
+        }
+        let alphabet: Vec<char> = spelling::alphabet(&source.languages).chars().collect();
+        // Another key instead of the right one.
+        for index in 0..letters.len() {
+            for &letter in alphabet.iter().filter(|&&l| l != letters[index]) {
+                buffer[index] = letter;
+                consider(&buffer);
+            }
+            buffer[index] = letters[index];
+        }
+        // A missed key. After the last one the text itself would start a native word.
+        for index in 0..letters.len() {
+            buffer.insert(index, ' ');
+            for &letter in &alphabet {
+                buffer[index] = letter;
+                consider(&buffer);
+            }
+            buffer.remove(index);
+        }
+        best
     }
 
     /// A native word may still be incomplete. Do not switch its recognized prefixes.
@@ -571,98 +881,93 @@ impl Detector {
                                     q: Query, spelling_aware: bool) -> Option<Suggestion<'a>> {
         let layouts = Self::live_targets(layouts, source);
         if count(word) < 4 || q.ignored.contains(&word.to_lowercase()) { return None; }
-        if self.is_native_prefix(word, &source.languages) { return None; }
+        if self.is_native_prefix(word, &source.languages) || Self::is_exception_prefix(word, q.ignored) { return None; }
         if let Some(address) = self.suggest_address(word, source, &layouts) {
             return (Self::is_explicit_address(&address.replacement) && !self.is_valid_native_text(word, source)).then_some(address);
         }
         let exact = self.suggest_full(word, source, &layouts, q, false, true);
         let exact_found = exact.is_some();
         let result = exact.or_else(|| self.suggest_prefix_while_typing(word, source, &layouts, q))?;
-        // For prefixes, block native typos that the spelling engine could repair.
-        if spelling_aware && self.has_native_spelling_alternative(word, source, &result.replacement,
-                                                                  if exact_found { u32::MAX } else { 20_000 }) { return None; }
-        if let Some(preferred_id) = q.preferred {
-            if result.target.id != preferred_id {
-                if let Some(preferred) = layouts.iter().find(|l| l.id == preferred_id) {
-                    if preferred.is_cyrillic() && result.target.is_cyrillic() {
-                        if let Some(alt) = source.convert(word, preferred) {
-                            if self.is_native_prefix(&alt, &preferred.languages) { return None; }
-                        }
-                    }
-                }
-            }
+        if spelling_aware {
+            let mut slips = NativeSlips::new(word, source);
+            if slips.outweigh(&result, exact_found, false, self) { return None; }
         }
+        if self.waits_for_remembered_cyrillic(&result, word, source, &layouts, q.preferred) { return None; }
         Some(result)
+    }
+
+    /// Between the Cyrillic layouts the remembered one may still be meant: the keys of
+    /// грош are the start of гроші, those of Пути the start of Путін, a name no list
+    /// has. The whole word decides.
+    fn waits_for_remembered_cyrillic(&self, result: &Suggestion, word: &str, source: &KeyboardLayout,
+                                     layouts: &[&KeyboardLayout], preferred: Option<&str>) -> bool {
+        let Some(preferred_id) = preferred else { return false };
+        if result.target.id == preferred_id { return false; }
+        let Some(preferred) = layouts.iter().find(|l| l.id == preferred_id) else { return false };
+        if !preferred.is_cyrillic() || !result.target.is_cyrillic() { return false; }
+        let Some(alternative) = source.convert(word, preferred) else { return false };
+        alternative != result.replacement || self.is_native_prefix(&alternative, &preferred.languages)
     }
 
     pub fn may_suggest_while_typing(&self, word: &str, source: &KeyboardLayout, layouts: &[&KeyboardLayout],
                                     ignored: &HashSet<String>, spelling_aware: bool) -> bool {
         let layouts = Self::live_targets(layouts, source);
-        if count(word) < 4 || ignored.contains(&word.to_lowercase()) || self.is_native_prefix(word, &source.languages) { return false; }
+        if count(word) < 4 || ignored.contains(&word.to_lowercase()) || self.is_native_prefix(word, &source.languages)
+            || Self::is_exception_prefix(word, ignored) { return false; }
         if let Some(address) = self.suggest_address(word, source, &layouts) {
             return Self::is_explicit_address(&address.replacement) && !self.is_valid_native_text(word, source);
         }
-        let mut native_alternative: Option<bool> = None;
-        let mut prefix_native_alternative: Option<bool> = None;
-        let suffix = core_and_suffix(word).1;
+        let mut slips = NativeSlips::new(word, source);
         layouts.iter().any(|target| {
             if target.id == source.id { return false; }
             let q = Query { ignored, preferred: Some(&target.id), context: "" };
             let exact = self.suggest_full(word, source, &layouts, q, false, true);
             let exact_found = exact.is_some();
             let Some(result) = exact.or_else(|| self.suggest_prefix_while_typing(word, source, &layouts, q)) else { return false };
-            if spelling_aware && (suffix.is_empty() || result.replacement.ends_with(suffix)) {
-                if !exact_found {
-                    let alt = *prefix_native_alternative.get_or_insert_with(||
-                        self.has_native_spelling_alternative(word, source, &result.replacement, 20_000));
-                    if alt { return false; }
-                } else {
-                    let alt = *native_alternative.get_or_insert_with(||
-                        self.has_native_spelling_alternative(word, source, &result.replacement, u32::MAX));
-                    if alt { return false; }
-                }
-            }
-            if result.target.id != target.id && target.is_cyrillic() && result.target.is_cyrillic() {
-                if let Some(alt) = source.convert(word, target) {
-                    if self.is_native_prefix(&alt, &target.languages) { return false; }
-                }
-            }
-            true
+            if spelling_aware && slips.outweigh(&result, exact_found, false, self) { return false; }
+            !self.waits_for_remembered_cyrillic(&result, word, source, &layouts, Some(&target.id))
         })
     }
 
-    /// Typing stopped on a word too short to switch while it is typed (search fields get
-    /// no Space): checked as a complete word, unless it may still grow into a native word.
+    /// Typing stopped on a word that did not switch while it was typed: too short for that
+    /// (Countries on Unity: гыф → usa), or close to a native word (рфму: have, next to раму).
+    /// A search field gets no Space to check it, so it is checked as a complete word, unless
+    /// it may still grow into a native word (рус → руслан).
     pub fn suggest_after_pause<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
-                                   q: Query) -> Option<Suggestion<'a>> {
-        if !(2..=3).contains(&count(word)) || self.is_native_prefix(word, &source.languages) { return None; }
-        self.suggest_full(word, source, &Self::live_targets(layouts, source), q, false, true)
+                                   q: Query, spelling_aware: bool) -> Option<Suggestion<'a>> {
+        let layouts = Self::live_targets(layouts, source);
+        if count(word) < 2 || q.ignored.contains(&word.to_lowercase()) || self.is_native_prefix(word, &source.languages)
+            || Self::is_exception_prefix(word, q.ignored) { return None; }
+        // As while typing: a bare name.tld may be the start of a word (зароютс → pfhj.nc).
+        if count(word) >= 4 {
+            if let Some(address) = self.suggest_address(word, source, &layouts) {
+                return (Self::is_explicit_address(&address.replacement) && !self.is_valid_native_text(word, source)).then_some(address);
+            }
+        }
+        let result = self.suggest_full(word, source, &layouts, q, false, true)?;
+        if spelling_aware {
+            let mut slips = NativeSlips::new(word, source);
+            if slips.outweigh(&result, true, true, self) { return None; }
+        }
+        if count(word) >= 4 && self.waits_for_remembered_cyrillic(&result, word, source, &layouts, q.preferred) { return None; }
+        Some(result)
     }
 
     pub fn may_suggest_after_pause(&self, word: &str, source: &KeyboardLayout, layouts: &[&KeyboardLayout],
-                                   ignored: &HashSet<String>) -> bool {
+                                   ignored: &HashSet<String>, spelling_aware: bool) -> bool {
         layouts.iter().any(|t| t.id != source.id
-            && self.suggest_after_pause(word, source, layouts, Query { ignored, preferred: Some(&t.id), context: "" }).is_some())
+            && self.suggest_after_pause(word, source, layouts, Query { ignored, preferred: Some(&t.id), context: "" }, spelling_aware).is_some())
     }
 
     /// Frequency corpora include initials (b, f, z). Only actual one-letter words count.
     fn suggest_single_letter<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
                                  q: Query) -> Option<Suggestion<'a>> {
-        fn is_word(value: &str, languages: &[Language]) -> bool {
-            let lower = value.to_lowercase();
-            languages.iter().any(|l| match l {
-                Language::English => value == "a" || value == "A" || value == "I",
-                Language::German => false,
-                Language::Russian => count(&lower) == 1 && "яиауксвзо".contains(lower.as_str()),
-                Language::Ukrainian => count(&lower) == 1 && "яіауйвзсоє".contains(lower.as_str()),
-            })
-        }
         let first = word.chars().next()?;
-        if !is_letter(first) || is_word(word, &source.languages) { return None; }
+        if !is_letter(first) || is_one_letter_word(word, &source.languages) { return None; }
         let candidates: Vec<Suggestion<'a>> = layouts.iter().filter_map(|&target| {
             if target.id == source.id { return None; }
             let output = source.convert(word, target)?;
-            (output != word && is_word(&output, &target.languages))
+            (output != word && is_one_letter_word(&output, &target.languages))
                 .then(|| Suggestion { original: word.into(), replacement: output, target, score: 1.0 })
         }).collect();
         // An initial inside English text (D, P) stays when the context is the source language.
@@ -674,6 +979,72 @@ impl Detector {
         let preference = self.contextual_preference(q.context, &candidates).or_else(|| q.preferred.map(String::from));
         if let Some(p) = candidates.iter().find(|c| Some(&c.target.id) == preference.as_ref()) { return Some(p.clone()); }
         if candidates.len() == 1 { candidates.into_iter().next() } else { None }
+    }
+}
+
+pub(crate) fn is_one_letter_word(value: &str, languages: &[Language]) -> bool {
+    let lower = value.to_lowercase();
+    languages.iter().any(|l| match l {
+        Language::English => value == "a" || value == "A" || value == "I",
+        Language::German => false,
+        Language::Russian => count(&lower) == 1 && "яиауксвзо".contains(lower.as_str()),
+        Language::Ukrainian => count(&lower) == 1 && "яіауйвзсоє".contains(lower.as_str()),
+    })
+}
+
+/// The native words one slip away from a word that is still being typed, weighed against
+/// what another layout makes of it. The neighbour search runs once for all targets.
+struct NativeSlips<'w> {
+    word: &'w str,
+    source: &'w KeyboardLayout,
+    weight: Option<f64>,
+    any: Option<bool>,
+}
+
+impl<'w> NativeSlips<'w> {
+    fn new(word: &'w str, source: &'w KeyboardLayout) -> Self { NativeSlips { word, source, weight: None, any: None } }
+
+    /// A word of four letters or more may still grow, and so may a native word with a slip
+    /// in it: пукт has the keys of gern and starts пути. Three letters are next to the start
+    /// of too many words for that, and a word with a mark after it is finished.
+    fn slip_weight(&mut self, result: &Suggestion, suffix: &str, detector: &Detector) -> f64 {
+        if let Some(weight) = self.weight { return weight; }
+        let value = if count(self.word) >= 4 && suffix.is_empty() { detector.native_prefix_slip_weight(self.word, self.source) }
+            else { detector.native_slip_weight(self.word, self.source, &result.replacement, 2) };
+        self.weight = Some(value);
+        value
+    }
+
+    /// `complete`: typing stopped, so the word is judged like a finished one.
+    fn outweigh(&mut self, result: &Suggestion, exact: bool, complete: bool, detector: &Detector) -> bool {
+        // A symbol at the end that the other layout turns into a letter is no suffix of a native word.
+        let suffix = core_and_suffix(self.word).1;
+        if !(suffix.is_empty() || result.replacement.ends_with(suffix)) { return false; }
+        if exact {
+            // The user's own word is what they meant; capitals are typed on purpose.
+            let letters = letters(self.word);
+            if result.score >= EXCEPTION_SCORE || (count(&letters) > 1 && letters == letters.to_uppercase()) { return false; }
+        }
+        // The two Cyrillic layouts share most keys: while the word may still grow, a native
+        // word one slip away leaves it alone, and its end decides.
+        if self.source.is_cyrillic() == result.target.is_cyrillic() {
+            if !exact { return false; }
+            let (word, source) = (self.word, self.source);
+            return *self.any.get_or_insert_with(|| detector.native_slip_weight(word, source, &result.replacement, 4) > 0.0);
+        }
+        let slip = self.slip_weight(result, suffix, detector);
+        if slip <= 0.0 { return false; }
+        // Typing stopped on a short word: it is a finished one.
+        if count(self.word) < 4 { return detector.layout_frequency(result) * spelling::LAYOUT_OVER_SLIP < slip; }
+        // A rare word is as often the start of a misspelt native one (abitr… for arbitrary
+        // has the keys of фишек): its end decides, or a pause.
+        if exact && !complete && result.score < common_word_score() { return true; }
+        // For the start of a word, the likeliest word that begins so stands for the layout.
+        let frequency = if exact { detector.layout_frequency(result) } else {
+            detector.best_rank_starting_with(&canonical(&result.replacement.to_lowercase()), &result.target.languages, true)
+                .map_or(0.0, |r| 1.0 / r as f64)
+        };
+        frequency * spelling::LAYOUT_OVER_SLIP_WHILE_TYPING < slip
     }
 }
 

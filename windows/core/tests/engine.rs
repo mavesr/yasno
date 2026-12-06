@@ -462,13 +462,14 @@ fn diagnostics_note_each_finished_word_and_what_was_done() {
     assert_eq!(notes[5]["text"], "hello");
 
     // A click in the middle of a word, and a field that may hold a secret.
-    let mut sim = Sim::new(standard(), US, "ghb", false);
+    // (hel is the start of an English word: a pause after it switches nothing.)
+    let mut sim = Sim::new(standard(), US, "hel", false);
     sim.engine.set_diagnostics(true);
     sim.engine.set_redact(Some(SECRET));
     let (_, mut sim) = sim.run_slowly();
     sim.engine.caret_moved();
     let notes = sim.engine.take_notes();
-    assert_eq!(notes.len(), 1);
+    assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0]["event"], "word_dropped");
     assert_eq!(notes[0]["reason"], "mouse click");
     assert_eq!(notes[0]["text"], SECRET);

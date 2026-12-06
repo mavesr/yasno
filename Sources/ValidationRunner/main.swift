@@ -13,11 +13,29 @@ do {
     if arguments.contains("--help") {
         print("""
         YasnoValidate --profile quick|full --seed 20261018 --output PATH [--lexicon-root PATH] [--case ID] [--strict-coverage]
-        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID]
+        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID] [--misses] [--all]
+        YasnoValidate --suite type [--start ABC] [--cyrillic Russian] [--latin ABC] [--layouts ABC,Russian,Ukrainian]
+                      [--preferred Russian] [--ignored word,word] [--no-spelling] [--no-live]   (lines of intended text on stdin)
         """)
         exit(0)
     }
     let suite = value("--suite", fallback: "engine")!
+    if suite == "type" {
+        let names = value("--layouts", fallback: "ABC,Russian,Ukrainian")!.split(separator: ",").map(String.init)
+        let ignored = Set((value("--ignored") ?? "").split(separator: ",").map { $0.lowercased() })
+        let probe = try TypingProbe(layouts: names, start: value("--start", fallback: "ABC")!,
+                                    cyrillic: value("--cyrillic", fallback: "Russian")!, latin: value("--latin", fallback: "ABC")!,
+                                    preferred: value("--preferred"), ignored: ignored,
+                                    correctSpelling: !arguments.contains("--no-spelling"), liveTicks: !arguments.contains("--no-live"))
+        while let line = readLine() {
+            guard !line.isEmpty else { continue }
+            guard let result = probe.type(line) else { print("\(line)\t(cannot be typed in these layouts)"); continue }
+            let edits = result.edits.map { "\($0.original)→\($0.replacement)\($0.live ? " live" : "")" }.joined(separator: ", ")
+            let verdict = result.text == line ? "ok  " : (result.text == result.typed ? "MISS" : "DIFF")
+            print("\(verdict)\t\(result.typed)\t⇒ \(result.text)\t[\(result.finalLayout)]\(edits.isEmpty ? "" : "\t{\(edits)}")")
+        }
+        exit(0)
+    }
     let profile = value("--profile", fallback: "quick")!
     let profiles = suite == "scenarios" ? ["quick", "full", "huge"] : ["quick", "full"]
     guard ["engine", "scenarios"].contains(suite), profiles.contains(profile),
@@ -35,7 +53,7 @@ do {
     defer { try? failures.close() }
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let write: (ValidationRecord) -> Void = { record in
-        if record.outcome != "passed", let data = try? encoder.encode(record) {
+        if record.outcome != "passed" || arguments.contains("--all"), let data = try? encoder.encode(record) {
             failures.write(data); failures.write(Data([10]))
         }
     }
@@ -44,7 +62,10 @@ do {
     let reportEncoder = JSONEncoder(); reportEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     if suite == "scenarios" {
         let testData = URL(fileURLWithPath: value("--testdata", fallback: ".build/testdata/prepared")!, isDirectory: true)
-        let report = try ScenarioSuite(testData: testData).run(profile: profile, seed: seed, onlyCase: value("--case"), emit: write)
+        let scenarios = try ScenarioSuite(testData: testData)
+        scenarios.writesWordMisses = arguments.contains("--misses")
+        scenarios.writesEveryCase = arguments.contains("--all")
+        let report = try scenarios.run(profile: profile, seed: seed, onlyCase: value("--case"), emit: write)
         try reportEncoder.encode(report).write(to: output.appendingPathComponent("report.json"), options: .atomic)
         markdown = ScenarioSummary.markdown(report)
         failed = false

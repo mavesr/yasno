@@ -212,7 +212,9 @@ public final class Engine {
         receipt = nil
         pendingTypingToken = token
         pauseTask?.cancel(); pauseTask = nil
-        if (2...3).contains(token.text.count) {
+        // A short word, or one close to a native word, switches only at its end. A search field
+        // gives it no Space: once typing stops on it, it is checked as complete.
+        if token.text.count >= 2 {
             let task = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pauseTask = nil
@@ -305,7 +307,7 @@ public final class Engine {
                     "reason": "dictionaries see no other layout", "spelling": request.correctSpelling]))
                 return
             }
-            guard let suggestion = detector.correction(request, context: "") else {
+            guard let suggestion = detector.correction(request, context: token.context) else {
                 Diagnostics.note("no_suggestion", Diagnostics.word(token, live: whileTyping, ["reason": "no correction"]))
                 return
             }
@@ -324,7 +326,7 @@ public final class Engine {
                 "result": typed ? "success" : "failed", "replacement": suggestion.replacement, "target": suggestion.target.id,
                 "deletions": edit.deletions, "layout_after": currentIDSafe()]))
             queue.sync {
-                self.handle(typed, original: token.text, replacement: suggestion.replacement, sourceID: source.id,
+                self.handle(typed, original: token.text, erased: token.text, replacement: suggestion.replacement, sourceID: source.id,
                             target: suggestion.target, live: whileTyping, keystrokeSuffix: token.suffix, app: token.app)
             }
         }
@@ -387,11 +389,15 @@ public final class Engine {
         return stroke
     }
 
-    private func handle(_ success: Bool, original: String, replacement: String, sourceID: String, target: KeyboardLayout,
-                        cycle: LayoutCycle? = nil, live: Bool = false, physicalKeys: [KeyboardLayout.KeyStroke]? = nil,
-                        keystrokeSuffix: String, app: String) {
+    /// `erased` is what was on screen before `replacement` was typed in its place.
+    private func handle(_ success: Bool, original: String, erased: String, replacement: String, sourceID: String,
+                        target: KeyboardLayout, cycle: LayoutCycle? = nil, live: Bool = false,
+                        physicalKeys: [KeyboardLayout.KeyStroke]? = nil, keystrokeSuffix: String, app: String) {
         guard success else { setDetail("Не удалось переключить раскладку для замены."); return }
-        if !live { monitor.reset() }
+        if !live {
+            monitor.reset(keepingContext: true)
+            monitor.noteEdit(erased: erased, replacement: replacement, suffix: keystrokeSuffix)
+        }
         corrections += 1
         receipt = Receipt(original: original, replacement: replacement, sourceID: sourceID, layoutID: target.id, cycle: cycle,
                           live: live, physicalKeys: physicalKeys, keystrokes: (keystrokeSuffix, monitor.revision), app: app)
@@ -474,7 +480,8 @@ public final class Engine {
                       type(KeystrokeEdit(typed: receipt.replacement, replacement: converted, suffix: suffix),
                            typed: receipt.replacement, suffix: suffix, from: current, in: target) else { return true }
                 queue.sync {
-                    self.handle(true, original: receipt.original, replacement: converted, sourceID: receipt.sourceID, target: target,
+                    self.handle(true, original: receipt.original, erased: receipt.replacement, replacement: converted,
+                                sourceID: receipt.sourceID, target: target,
                                 cycle: cycle, physicalKeys: receipt.physicalKeys, keystrokeSuffix: suffix, app: app)
                 }
                 return true
@@ -489,6 +496,8 @@ public final class Engine {
                 _ = self.selectManually(origin, app: app)
                 if receipt.live, suffix.isEmpty {
                     self.monitor.resumeAfterLiveCorrection(text: receipt.original, sourceID: origin.id, app: app)
+                } else {
+                    self.monitor.noteEdit(erased: receipt.replacement, replacement: receipt.original, suffix: suffix)
                 }
                 self.receipt?.keystrokes?.revision = self.monitor.revision
                 self.setDetail("Замена отменена.")
@@ -504,7 +513,8 @@ public final class Engine {
         let compatible = KeyboardLayout.cycleOrder(layouts).filter { source.convert(token.text, to: $0) != nil }
         let cycle = LayoutCycle(layoutIDs: compatible.map(\.id), startingID: sourceID, firstTargetID: candidate.target.id)
         queue.sync {
-            self.handle(true, original: token.text, replacement: candidate.replacement, sourceID: sourceID, target: candidate.target,
+            self.handle(true, original: token.text, erased: token.text, replacement: candidate.replacement, sourceID: sourceID,
+                        target: candidate.target,
                         cycle: cycle, physicalKeys: token.physicalKeys, keystrokeSuffix: token.suffix, app: app)
         }
         return true

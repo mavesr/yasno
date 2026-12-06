@@ -12,9 +12,10 @@ final class Audit20261024Tests: XCTestCase {
     func testExceptionsHoldWithSymbolsAroundTheWordAndAnyApostrophe() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
         let active = [abc, ru, uk]
-        func request(_ text: String, _ source: KeyboardLayout, ignored: Set<String>, whileTyping: Bool = false) -> CorrectionRequest {
+        func request(_ text: String, _ source: KeyboardLayout, ignored: Set<String>, whileTyping: Bool = false,
+                     remembered: KeyboardLayout? = nil) -> CorrectionRequest {
             CorrectionRequest(text: text, source: source, layouts: active, ignored: ignored,
-                              preferredTargetID: nil, correctSpelling: true, whileTyping: whileTyping)
+                              preferredTargetID: remembered?.id, correctSpelling: true, whileTyping: whileTyping)
         }
         for (typed, ignored, source) in [("#ghbdtn", "#ghbdtn", abc), ("/helllo", "/helllo", abc), ("nsc$", "nsc$", abc),
                                          ("п’ятницця", "п'ятницця", uk), ("комп’юттер", "комп'юттер", uk),
@@ -25,7 +26,8 @@ final class Audit20261024Tests: XCTestCase {
         }
         // Without the exception the same words are corrected.
         XCTAssertEqual(detector.correction(request("#ghbdtn", abc, ignored: []), context: "")?.replacement, "#привет")
-        XCTAssertEqual(detector.correction(request("nsc$", abc, ignored: []), context: "")?.replacement, "тыс$")
+        // тыс and тис are both written: the layout the user chose last decides.
+        XCTAssertEqual(detector.correction(request("nsc$", abc, ignored: [], remembered: ru), context: "")?.replacement, "тыс$")
     }
 
     func testManualConversionKeepsQuotesAroundAWord() throws {

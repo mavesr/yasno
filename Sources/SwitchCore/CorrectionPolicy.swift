@@ -71,7 +71,8 @@ extension Detector {
                                    ignored: request.ignored, preferredTargetID: request.preferredTargetID) != nil
         }
         if request.whileTyping, request.paused {
-            return maySuggestAfterPause(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored)
+            return maySuggestAfterPause(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
+                                        spellingAware: request.correctSpelling)
         }
         return request.whileTyping
             ? maySuggestWhileTyping(request.text, source: request.source, layouts: request.layouts,
@@ -100,7 +101,8 @@ extension Detector {
         }
         if request.whileTyping, request.paused {
             return suggestAfterPause(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
-                                     preferredTargetID: request.preferredTargetID, context: context)
+                                     preferredTargetID: request.preferredTargetID, context: context,
+                                     spellingAware: request.correctSpelling)
         }
         return request.whileTyping
             ? suggestWhileTyping(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,

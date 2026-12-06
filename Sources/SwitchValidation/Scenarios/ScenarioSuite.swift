@@ -64,6 +64,10 @@ public final class ScenarioSuite {
 
     let detector = Detector()
     let data: ScenarioData
+    /// Word-level misses are only counted by default; a run that looks for a regression lists them.
+    public var writesWordMisses = false
+    /// Passed cases as well, so that two runs can be compared case by case.
+    public var writesEveryCase = false
     private(set) var setups: [Setup] = []
     private var keyboards: [String: PhysicalKeyboard] = [:]
 
@@ -116,7 +120,8 @@ public final class ScenarioSuite {
         var intoOtherWord: [String: Int] = [:]
         var sessions = 0
         let isWord: (String) -> Bool
-        init(isWord: @escaping (String) -> Bool) { self.isWord = isWord }
+        let writeAll: Bool
+        init(isWord: @escaping (String) -> Bool, writeAll: Bool = false) { self.isWord = isWord; self.writeAll = writeAll }
 
         /// Every non-passing sentence is written to failures.jsonl. Word-level misses are
         /// counted only (there can be millions); their harmful changes are written.
@@ -138,11 +143,12 @@ public final class ScenarioSuite {
                 value.words += words.total; value.wrongWords += words.wrong; value.edits += words.edits
                 self.words[category] = value
             }
-            guard outcome != "passed" else { return }
+            guard outcome != "passed" || writeAll else { return }
             let record = ValidationRecord(id: id, category: category, required: false, input: input,
                 expected: expected, actual: actual, source: source, target: target, expectedLayout: nil,
                 outcome: outcome, microseconds: 0)
-            if outcome == "different" || writeMisses { failures.append(record) }
+            if outcome == "different" || writeMisses || writeAll { failures.append(record) }
+            guard outcome != "passed" else { return }
             if sampleCounts[category, default: 0] < 30 { samples.append(record); sampleCounts[category, default: 0] += 1 }
         }
     }
@@ -152,7 +158,7 @@ public final class ScenarioSuite {
         var results = [Partial?](repeating: nil, count: chunks)
         let lock = NSLock()
         DispatchQueue.concurrentPerform(iterations: chunks) { c in
-            let partial = Partial(isWord: isWord)
+            let partial = Partial(isWord: isWord, writeAll: writesEveryCase)
             for i in (c * chunk)..<min(count, (c + 1) * chunk) { body(i, partial) }
             lock.lock(); results[c] = partial; lock.unlock()
         }
@@ -299,6 +305,13 @@ public final class ScenarioSuite {
                              steps: plain, start: wrong, preferred: opposite, expected: expected,
                              typed: plainRender(plain, in: wrong).trimmingCharacters(in: .whitespaces))
                 }
+                // The user forgot to leave the other Cyrillic layout, the one chosen last.
+                if let opposite = setup.opposite {
+                    let forgotten = layout(opposite), name = Self.suffix(forgotten)
+                    simulate("s/\(language)/forgotten-\(name)/\(n)", "sentence/forgotten-\(name)/\(language)",
+                             steps: plain, start: forgotten, preferred: opposite, expected: expected,
+                             typed: plainRender(plain, in: forgotten).trimmingCharacters(in: .whitespaces))
+                }
             }
 
             // 4. One realistic slip in one word, right layout. 5. The same in the first long
@@ -378,7 +391,7 @@ public final class ScenarioSuite {
                     partial.sessions += 1
                     let plain = plainRender(steps, in: start).trimmingCharacters(in: .whitespaces)
                     partial.add(id: id, category: category, input: plain, expected: expected, actual: actual,
-                                missed: [typed], source: start.id, target: outcome.finalLayout, writeMisses: false)
+                                missed: [typed], source: start.id, target: outcome.finalLayout, writeMisses: writesWordMisses)
                 }
                 // A corrected word typed again in the layout it ended in must stay as it is:
                 // no second change and no switching back and forth.
@@ -459,7 +472,7 @@ public final class ScenarioSuite {
                 let plain = plainRender(steps, in: start).trimmingCharacters(in: .whitespaces)
                 partial.add(id: id, category: "real-typo/\(pair.source)/\(verdict.rawValue)/\(mode)/\(language)",
                             input: plain, expected: expected, actual: actual, missed: [pair.typed],
-                            source: start.id, target: outcome.finalLayout, writeMisses: false)
+                            source: start.id, target: outcome.finalLayout, writeMisses: writesWordMisses)
             }
         }
     }

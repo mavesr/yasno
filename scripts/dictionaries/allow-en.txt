@@ -1,0 +1,12 @@
+# Words of two or three letters the Hunspell dictionaries lack. They are taken at the
+# frequency the sources give them. One in capitals is an abbreviation (see build-dictionaries.py).
+# Interjections.
+ahh ohh uhh mmm aww ew eww umm uhm hah agh ehh grr tsk gah nuh pff mhm wah naw yeh hee bam ooo
+# Shortened words of chats.
+pls plz ppl thx fam sus lil luv coz cuz tho ur abt wut lvl ez kk xd xo meds
+# Abbreviations of chats.
+OMG IDK TBH IRL BRB SMH FFS NVM JK GG DM GF IKR TMI TBD POV NGL TBF WTH TFW IDC RN
+# Other abbreviations.
+DIY UFC WWE MMA CSI DLC LTE NPC ETF PvP VOD NDA HTC PSP EDM PCR BMI OCD FC HK PSG BTS IOC NYT TSA PPV MLS FB IG OG
+# Names and months that the dictionaries also have as abbreviations (SAM, MIA, DEC).
+sam mia ira nat dec apr

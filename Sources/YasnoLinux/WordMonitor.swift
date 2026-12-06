@@ -13,6 +13,8 @@ public final class WordMonitor {
         public let revision: UInt64
         public var liveConverted = false
         public var physicalKeys: [KeyboardLayout.KeyStroke]? = nil
+        /// The text typed before the word in this field, as the text before the caret is on the Mac.
+        public var context = ""
     }
 
     var onToken: ((Token) -> Void)?
@@ -31,6 +33,10 @@ public final class WordMonitor {
     var secureInput: () -> Bool = { false }
 
     private(set) var token = ""
+    /// What was typed in this field before the word: the words finished since the last click,
+    /// application change or caret move, with corrections applied. Up to `contextLimit` characters.
+    private(set) var context = ""
+    static let contextLimit = 256
     private var physicalKeys: [KeyboardLayout.KeyStroke]? = []
     private var completedToken: Token?
     private var liveConverted = false
@@ -47,7 +53,7 @@ public final class WordMonitor {
 
     func syncSource(_ id: String) {
         guard sourceID != id else { return }
-        reset(reason: "layout changed", ["new_layout": id]); sourceID = id
+        reset(reason: "layout changed", ["new_layout": id], keepingContext: true); sourceID = id
     }
 
     func syncApplication(_ id: String) {
@@ -62,11 +68,35 @@ public final class WordMonitor {
             .merging(extra) { _, new in new })
     }
 
-    func reset(reason: String = "reset", _ extra: [String: Any] = [:]) {
+    func reset(reason: String = "reset", _ extra: [String: Any] = [:], keepingContext: Bool = false) {
         drop(reason, extra)
+        if !keepingContext { context = "" }
         _ = hub.bump()
         token = ""; physicalKeys = []; completedToken = nil; liveConverted = false; composing = false; shiftGesture.reset()
         onCancelAnalysis?()
+    }
+
+    private func appendContext(_ text: String) {
+        context += text
+        if context.count > Self.contextLimit { context = String(context.suffix(Self.contextLimit)) }
+    }
+
+    /// The word before the caret was replaced: `erased` and `suffix` became `replacement` and
+    /// `suffix`. A word still being typed (no suffix) joins the context as replaced.
+    func noteEdit(erased: String, replacement: String, suffix: String) {
+        if context.hasSuffix(erased + suffix) {
+            context = String(context.dropLast((erased + suffix).count))
+            appendContext(replacement + suffix)
+        } else if suffix.isEmpty {
+            appendContext(replacement)
+        } else {
+            context = ""
+        }
+    }
+
+    /// Backspace erased the last `count` characters before the caret.
+    private func eraseContext(_ count: Int) {
+        if context.count >= count { context.removeLast(count) } else { context = "" }
     }
 
     func resumeAfterLiveCorrection(text: String, sourceID: String, app: String) {
@@ -77,7 +107,7 @@ public final class WordMonitor {
 
     private func snapshot(suffix: String = "", revision: UInt64) -> Token {
         Token(text: token, suffix: suffix, sourceID: sourceID, app: app, revision: revision,
-              liveConverted: liveConverted, physicalKeys: physicalKeys)
+              liveConverted: liveConverted, physicalKeys: physicalKeys, context: context)
     }
 
     private var clean: Bool {
@@ -138,9 +168,15 @@ public final class WordMonitor {
         let mac = KeyCodes.evdevToMac[code]
         let previous = completedToken
         if code != KeyCodes.space && !(code == KeyCodes.backspace && clean) { completedToken = nil }
-        guard clean else { drop("shortcut with Ctrl, Alt or Super", ["key": Int(code)]); token = ""; physicalKeys = []; onCancelAnalysis?(); return }
+        guard clean else {
+            drop("shortcut with Ctrl, Alt or Super", ["key": Int(code)])
+            token = ""; physicalKeys = []; context = ""; onCancelAnalysis?(); return
+        }
         // The desktop repeats a held key itself; the kernel's repeat count is not what the field got.
-        if event.value == 2 { drop("held key repeated", ["key": Int(code)]); token = ""; physicalKeys = []; completedToken = nil; onCancelAnalysis?(); return }
+        if event.value == 2 {
+            drop("held key repeated", ["key": Int(code)])
+            token = ""; physicalKeys = []; completedToken = nil; context = ""; onCancelAnalysis?(); return
+        }
         if code == KeyCodes.backspace {
             if !token.isEmpty {
                 token.removeLast()
@@ -148,50 +184,64 @@ public final class WordMonitor {
                 onProgress?(snapshot(revision: revision))
             } else if let previous {
                 if previous.suffix.count > 1 {
+                    eraseContext(1)
                     completedToken = Token(text: previous.text, suffix: String(previous.suffix.dropLast()),
                         sourceID: previous.sourceID, app: previous.app, revision: revision,
-                        liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys)
+                        liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys, context: previous.context)
                 } else {
+                    // The word is open again: it leaves the context.
+                    if context.hasSuffix(previous.text + previous.suffix) { eraseContext((previous.text + previous.suffix).count) }
+                    else { context = previous.context }
                     completedToken = nil
                     token = previous.text; physicalKeys = previous.physicalKeys; liveConverted = previous.liveConverted
                     onProgress?(snapshot(revision: revision))
                 }
+            } else {
+                eraseContext(1)
             }
             return
         }
         if code == KeyCodes.space || code == KeyCodes.tab || navigation.contains(code) { composing = false }
         if code == KeyCodes.tab, !token.isEmpty {
             let completed = snapshot(revision: revision)
+            appendContext(token + "\t")
             token = ""; physicalKeys = []; liveConverted = false
             onToken?(completed); return
         }
         if code == KeyCodes.tab || navigation.contains(code) {
             drop("Enter, Escape or an arrow key", ["key": Int(code)])
+            // Enter and Tab type text; Escape and the arrows may have moved the caret anywhere.
+            if code == KeyCodes.enter || code == 96 { appendContext(token + "\n") }
+            else if code == KeyCodes.tab { appendContext("\t") }
+            else { context = "" }
             token = ""; physicalKeys = []; onCancelAnalysis?(); return
         }
         if code == KeyCodes.space {
             if !token.isEmpty {
                 let completed = snapshot(suffix: " ", revision: revision)
                 completedToken = completed
+                appendContext(token + " ")
                 onToken?(completed)
             } else if let previous = completedToken, previous.suffix.count < 8 {
                 completedToken = Token(text: previous.text, suffix: previous.suffix + " ", sourceID: previous.sourceID,
-                    app: previous.app, revision: revision, liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys)
-            } else { completedToken = nil }
+                    app: previous.app, revision: revision, liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys,
+                    context: previous.context)
+                appendContext(" ")
+            } else { completedToken = nil; appendContext(" ") }
             token = ""; physicalKeys = []; liveConverted = false; return
         }
         let caps = hub.capsLock
         guard let mac, let layout = layouts.first(where: { $0.id == sourceID }),
               let string = layout.character(key: mac, shift: shift, capsLock: caps) else {
             drop("key without a character in the layout", ["key": Int(code), "known_layout": layouts.contains { $0.id == sourceID }])
-            token = ""; return
+            token = ""; context = ""; return
         }
         if composing || layout.isDeadKey(key: mac, shift: shift, capsLock: caps) {
             drop("dead key", ["key": Int(code)])
-            composing = true; token = ""; physicalKeys = []; onCancelAnalysis?(); return
+            composing = true; token = ""; physicalKeys = []; context = ""; onCancelAnalysis?(); return
         }
         guard !string.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              token.count + string.count <= 512 else { drop("control character or overlong word"); token = ""; return }
+              token.count + string.count <= 512 else { drop("control character or overlong word"); token = ""; context = ""; return }
         token += string
         physicalKeys?.append(.init(key: mac, shift: shift, capsLock: caps))
         onProgress?(snapshot(revision: revision))

@@ -163,6 +163,24 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(rig.desktop.field, "Привет ")
     }
 
+    /// The words typed before in the same field are the sentence so far, as the text before
+    /// the caret is on the Mac: W. has the keys of Цю, but inside an English sentence it is an initial.
+    func testTheSentenceSoFarDecides() {
+        let rig = TypingRig()
+        rig.settings.update { $0.lastManualCyrillic = "xkb:ua" }
+        var random = SystemRandomNumberGenerator()
+        rig.click()
+        rig.type("I saw George W. Bush ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "I saw George W. Bush ")
+        // A click elsewhere starts a new sentence: there W. is that word.
+        rig.desktop.clear()
+        rig.click()
+        rig.type("W. ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "Цю ")
+    }
+
     func testFailedLayoutSwitchLeavesTheWordAsTyped() {
         let rig = TypingRig()
         var random = SystemRandomNumberGenerator()

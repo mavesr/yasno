@@ -13,7 +13,7 @@ do {
     if arguments.contains("--help") {
         print("""
         YasnoValidate --profile quick|full --seed 20261018 --output PATH [--lexicon-root PATH] [--case ID] [--strict-coverage]
-        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID] [--misses]
+        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID] [--misses] [--all]
         YasnoValidate --suite type [--start ABC] [--cyrillic Russian] [--latin ABC] [--layouts ABC,Russian,Ukrainian]
                       [--preferred Russian] [--ignored word,word] [--no-spelling] [--no-live]   (lines of intended text on stdin)
         """)
@@ -53,7 +53,7 @@ do {
     defer { try? failures.close() }
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     let write: (ValidationRecord) -> Void = { record in
-        if record.outcome != "passed", let data = try? encoder.encode(record) {
+        if record.outcome != "passed" || arguments.contains("--all"), let data = try? encoder.encode(record) {
             failures.write(data); failures.write(Data([10]))
         }
     }
@@ -64,6 +64,7 @@ do {
         let testData = URL(fileURLWithPath: value("--testdata", fallback: ".build/testdata/prepared")!, isDirectory: true)
         let scenarios = try ScenarioSuite(testData: testData)
         scenarios.writesWordMisses = arguments.contains("--misses")
+        scenarios.writesEveryCase = arguments.contains("--all")
         let report = try scenarios.run(profile: profile, seed: seed, onlyCase: value("--case"), emit: write)
         try reportEncoder.encode(report).write(to: output.appendingPathComponent("report.json"), options: .atomic)
         markdown = ScenarioSummary.markdown(report)

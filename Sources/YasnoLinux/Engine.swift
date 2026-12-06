@@ -212,7 +212,9 @@ public final class Engine {
         receipt = nil
         pendingTypingToken = token
         pauseTask?.cancel(); pauseTask = nil
-        if (2...3).contains(token.text.count) {
+        // A short word, or one close to a native word, switches only at its end. A search field
+        // gives it no Space: once typing stops on it, it is checked as complete.
+        if token.text.count >= 2 {
             let task = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pauseTask = nil

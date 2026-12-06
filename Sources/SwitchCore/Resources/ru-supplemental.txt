@@ -71,9 +71,11 @@
 ёжик
 тыс 2000
 # Abbreviations as they are written in Russian. Ranked within 5000 they are never read
-# as a Latin word typed in the wrong layout (шт has the keys of "in", гр of "uh",
-# руб of "he,"), and above 2000 (two letters) or 4000 (three) no Latin text turns into them.
-шт 3000
+# as a Latin word typed in the wrong layout (гр has the keys of "uh", руб of "he,"), and
+# above 2000 (two letters) or 4000 (three) no Latin text turns into them.
+# Ranked beyond 5000, one whose keys spell an everyday Latin word gives way to it, except
+# after a number and inside a Russian sentence: шт is "in", оф the German "ja", гы "us".
+шт 5500
 гр 4500
 руб 4500
 ул 4500
@@ -100,15 +102,14 @@
 тп 4500
 др 4500
 РФ 3000
-УК 4500
 # Everyday chat words the spelling dictionary left out of the list.
 ок 1500
 ща 3000
 чё 2500
 че 2500
 ку 4500
-оф 4500
-гы 4500
+оф 8000
+гы 8000
 оч 3500
 мб 4000
 хз 4000

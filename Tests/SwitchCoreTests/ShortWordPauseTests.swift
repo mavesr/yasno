@@ -27,7 +27,7 @@ final class ShortWordPauseTests: XCTestCase {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
         let active = [abc, ru, uk]
         // Native words and beginnings of native words (рус → руслан, the → there), lone letters
-        // and longer words, which live typing already handles.
+        // and text that is no word in any layout.
         for (input, source) in [("рус", ru), ("при", ru), ("the", abc), ("us", abc), ("f", abc), ("z", abc),
                                 ("гыфу", ru), ("API", abc), ("ру", ru)] {
             XCTAssertFalse(detector.mayCorrect(request(input, source, active, paused: true)), input)

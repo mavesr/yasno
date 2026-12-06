@@ -13,7 +13,11 @@ extension Detector {
             // Capitals are typed on purpose and never respelled: ТАЕ is NFT, not a slip in ТАК.
             let letters = word.filter(\.isLetter)
             if letters.count > 1, letters == letters.uppercased() { return layout }
-            let slip = nativeSlipWeight(word, source: source, replacement: layout.replacement)
+            // The two Cyrillic layouts share most keys and are not weighed: there a native
+            // neighbour of a word of four letters or more is enough (єто is это).
+            let crossScript = Self.isCyrillic(source) != Self.isCyrillic(layout.target)
+            let slip = crossScript ? nativeSlipWeight(word, source: source, replacement: layout.replacement)
+                : (hasNativeSpellingAlternative(word, source: source, replacement: layout.replacement) ? 1 : 0)
             guard slip > 0 else { return layout }
             // The text is a word of another layout and one slip away from a native word.
             // The sentence so far decides, then the layout the user chose last.
@@ -31,8 +35,13 @@ extension Detector {
             // away (раму); a rare Latin word next to a common native one is a slip (ссем: всем,
             // not cctv). The remembered layout is always a Cyrillic one, so it cannot speak
             // for a Latin word.
-            if Self.isCyrillic(source) != Self.isCyrillic(layout.target) {
-                let weight = Self.frequency(of: layout) * (contextual == source.id ? Self.layoutOverSlipInSentence : Self.layoutOverSlip)
+            if crossScript {
+                // A listed Latin term is written inside a Cyrillic sentence as readily as at
+                // its start (скинь мне pdf); other Latin words less so, and a Cyrillic word
+                // inside a Latin sentence is rare.
+                let inSentence = !Self.isCyrillic(source) ? 1
+                    : (isAuthored(layout) ? Self.layoutOverSlip : Self.layoutOverSlipInSentence)
+                let weight = layoutFrequency(layout) * (contextual == source.id ? inSentence : Self.layoutOverSlip)
                 if weight >= slip { return layout }
                 // Outside a sentence of the typed language a close call is left as typed:
                 // respelling a word that was meant for the other layout is worse than leaving a slip.
@@ -50,13 +59,21 @@ extension Detector {
     /// sentence of the typed language the wrong layout is less likely.
     static let layoutOverSlip = 20.0
     static let layoutOverSlipInSentence = 4.0
-    /// While the word is typed it may still grow, so only a clear case switches early.
-    static let layoutOverSlipWhileTyping = 5.0
+    /// While the word is typed it may still grow in many ways, and switching a native word in
+    /// the middle is worse than waiting for its end: only a clear case switches early.
+    static let layoutOverSlipWhileTyping = 0.2
     /// How much likelier than the other layout's word the slip must be to be corrected.
     static let slipOverLayoutToRespell = 5.0
 
     /// The relative frequency of the word a layout suggestion stands for (Zipf: 1/rank).
     static func frequency(of suggestion: Suggestion) -> Double { pow(10, suggestion.score) / 50_001 }
+
+    /// The same for a finished word. One the frequency list lacks, which only the spelling
+    /// service knows or the compound rule accepts, is rarer than any listed word: celps is
+    /// cells with a slip, not судзи.
+    func layoutFrequency(_ suggestion: Suggestion) -> Double {
+        suggestion.score < Self.termScore && !isListed(suggestion) ? 1e-6 : Self.frequency(of: suggestion)
+    }
 
     func hasNativeSpellingAlternative(_ word: String, source: KeyboardLayout, replacement: String,
                                       maxRank: Int = .max) -> Bool {
@@ -70,7 +87,7 @@ extension Detector {
     /// there only a neighbouring key, a doubled, dropped or swapped letter is a slip.
     func nativeSlipWeight(_ word: String, source: KeyboardLayout, replacement: String) -> Double {
         guard let core = slipCore(word, source: source, replacement: replacement, shortest: 2) else { return 0 }
-        let floor = core.count < 4 ? 0.4 : 0
+        let floor = core.count < 4 ? Self.naturalSlip : 0
         var best = 0.0
         visitSpellingNeighbors(core, languages: source.languages) { text, rank in
             let slip = Self.slipLikelihood(typed: core, intended: text, layout: source)
@@ -145,14 +162,14 @@ extension Detector {
             let text: String
             let target: KeyboardLayout
             let rank: Int
+            /// The typed text as the target layout renders it, as typed and ready to compare.
+            let rendered: String
             let typed: String
-            let native: Bool
+            let prior: Double
+            var slip: Double { Detector.slipLikelihood(typed: typed, intended: text, layout: target) }
             /// Frequency (Zipf: 1/rank) times how likely this slip is on the keyboard. A slip
             /// in a word typed in the wrong layout needs both mistakes at once.
-            var weight: Double {
-                Detector.slipLikelihood(typed: typed, intended: text, layout: target) / Double(rank)
-                    * (native ? 1 : Detector.wrongLayoutPrior)
-            }
+            var weight: Double { slip / Double(rank) * prior }
         }
         var candidates: [Candidate] = []
         for target in layouts {
@@ -168,9 +185,17 @@ extension Detector {
             let neighbors = spellingNeighbors(WordText.canonical(rendered.lowercased()), languages: target.languages)
             // A valid word in another alphabet is a layout question, not a typo.
             if neighbors.isEmpty || (target.id != source.id && SystemLexicon.shared.knows(rendered, languages: target.languages)) { continue }
+            let prior = sourceCyrillic == targetCyrillic ? 1
+                : wrongLayoutPrior(source: source, target: target, context: context, length: core.count)
+            if prior == 0 { continue }
+            let typed = WordText.canonical(rendered.lowercased())
             for (text, frequency) in neighbors {
-                candidates.append(Candidate(text: text, target: target, rank: frequency,
-                                            typed: WordText.canonical(rendered.lowercased()), native: sourceCyrillic == targetCyrillic))
+                // Two mistakes at once in a short word take a natural slip: рчеез has the keys
+                // of hxttp, which is not http with an x from across the keyboard. Short text
+                // is one key away from many words; seven letters and more are next to one.
+                if sourceCyrillic != targetCyrillic, core.count < Self.longWord,
+                   Self.slipLikelihood(typed: typed, intended: text, layout: target) < Self.naturalSlip { continue }
+                candidates.append(Candidate(text: text, target: target, rank: frequency, rendered: rendered, typed: typed, prior: prior))
             }
         }
         // Merge identical RU/UK output for probability comparison, retaining the chosen
@@ -215,13 +240,14 @@ extension Detector {
             }
         }
         // A rarer word (приобррел → приобрел) needs the spelling service to agree that it
-        // is the only close word. Scenario runs showed that vetoing on the service's rare
-        // suggestions, or letting it propose words beyond the narrow case above, costs
+        // is the only close word, in the layout it was typed in or in the other one
+        // (rjveyhbcnbd → комуністів). Scenario runs showed that vetoing on the service's
+        // rare suggestions, or letting it propose words beyond the narrow case above, costs
         // more than it gains.
         if best.rank > 20_000 {
-            guard best.rank <= 50_000, core.count >= 6, best.target.id == source.id,
-                  source.languages.contains(where: {
-                      SystemLexicon.shared.oneEditGuesses(rawCore, language: $0) == [best.text]
+            guard best.rank <= 50_000, core.count >= 6,
+                  best.target.languages.contains(where: {
+                      SystemLexicon.shared.oneEditGuesses(best.target.id == source.id ? rawCore : best.rendered, language: $0) == [best.text]
                   }) else { return nil }
         }
         // A capital inside a sentence marks a name (Shaikh, Балеевой), except for German
@@ -244,8 +270,19 @@ extension Detector {
                           score: log10(50_001 / Double(chosen.rank)))
     }
 
-    /// How much rarer a word typed in the wrong layout is than one typed in the right one.
-    static let wrongLayoutPrior = 0.05
+    /// How much rarer a word with a slip typed in the wrong layout is than one typed in the
+    /// right one. A sentence starts in the wrong layout far more often than it goes on in
+    /// it. Inside a sentence of the typed language a slip is a native one, or a word the
+    /// list lacks: рупр there is рупор, not "heh" with a neighbouring key.
+    /// Three letters at the start of a sentence are as often an abbreviation (ttf, rft).
+    func wrongLayoutPrior(source: KeyboardLayout, target: KeyboardLayout, context: String, length: Int) -> Double {
+        guard Self.isInsideSentence(context) else { return length >= 4 ? 0.2 : 0.05 }
+        switch contextPreference(context, targets: [source, target]) {
+        case source.id: return 0
+        case target.id: return 1
+        default: return 0.05
+        }
+    }
 
     /// The contraction that `word` is without its apostrophe (dont, youre, thats), when
     /// exactly one place for the apostrophe gives a common one.
@@ -274,6 +311,14 @@ extension Detector {
         }
         return score > 0
     }
+
+    /// From this length on a word typed in the wrong layout may also have a key from across
+    /// the keyboard in it. Chosen on the scenario suite.
+    static let longWord = 7
+
+    /// The least likely slip that comes naturally: a neighbouring key, a swap, a doubled or
+    /// a missed letter. A key from across the keyboard is below it.
+    static let naturalSlip = 0.4
 
     /// How much likelier the best of several close words must be. Chosen on the
     /// scenario suite: lower values fix more slips but start changing intended words.
@@ -352,6 +397,10 @@ extension Detector {
         contextPreference(context, targets: candidates)
     }
 
+    static func alphabet(for languages: [Language]) -> [Character] {
+        languages.count == 1 ? alphabets[languages[0]]! : latinAlphabet
+    }
+
     private static let alphabets: [Language: [Character]] = [
         .russian: Array("абвгдеёжзийклмнопрстуфхцчшщъыьэюя"),
         .ukrainian: Array("абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'"),
@@ -365,7 +414,7 @@ extension Detector {
     private func visitSpellingNeighbors(_ word: String, languages: [Language],
                                         visit: (String, Int) -> Bool) {
         let letters = Array(word)
-        let alphabet = languages.count == 1 ? Self.alphabets[languages[0]]! : Self.latinAlphabet
+        let alphabet = Self.alphabet(for: languages)
         func consider(_ text: String) -> Bool {
             // An abbreviation is never what a slip was meant to be: pdt is not pdf.
             guard let frequency = rankLowercased(text, languages: languages),

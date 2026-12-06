@@ -76,9 +76,9 @@ final class AbbreviationTests: XCTestCase {
 
     func testRussianAbbreviationsStay() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian"), pc = try layout("Ukrainian-PC")
-        let words = ["шт", "руб", "гр", "кг", "см", "мм", "км", "мл", "тыс", "млн", "млрд", "мин", "сек", "ул", "стр",
-                     "вк", "тг", "лс", "пн", "вт", "ср", "чт", "пт", "сб", "вс", "тд", "тп", "др", "рф", "ук", "ща", "ку", "оф",
-                     "шт.", "руб.", "гр.", "ул.", "стр.", "кв.", "им.", "оф.", "т.д.", "т.е.", "Шт", "Руб", "Гр."]
+        let words = ["руб", "гр", "кг", "см", "мм", "км", "мл", "тыс", "млн", "млрд", "мин", "сек", "ул", "стр",
+                     "вк", "тг", "лс", "пн", "вт", "ср", "чт", "пт", "сб", "вс", "тд", "тп", "др", "рф", "ща", "ку",
+                     "шт.", "руб.", "гр.", "ул.", "стр.", "кв.", "им.", "оф.", "т.д.", "т.е.", "Руб", "Гр."]
         for layouts in [[abc, ru, uk], [abc, ru, pc]] {
             for word in words {
                 XCTAssertNil(detector.suggestCompleted(word, source: ru, layouts: layouts, preferredTargetID: ru.id,
@@ -86,14 +86,42 @@ final class AbbreviationTests: XCTestCase {
                 XCTAssertFalse(detector.maySuggestCompleted(word, source: ru, layouts: layouts, correctSpelling: true), word)
             }
         }
-        // After a number, where units are written.
-        XCTAssertNil(detector.suggestCompleted("шт", source: ru, layouts: [abc, ru, uk], context: "5 ", correctSpelling: true))
         XCTAssertNil(detector.suggestCompleted("руб", source: ru, layouts: [abc, ru, uk], context: "100 ", correctSpelling: true))
+    }
+
+    func testAnAbbreviationWithTheKeysOfAnEverydayWordFollowsTheSentence() throws {
+        let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
+        func completed(_ word: String, on source: KeyboardLayout, context: String = "") -> String? {
+            detector.suggestCompleted(word, source: source, layouts: [abc, ru, uk], preferredTargetID: source.id,
+                                      context: context, correctSpelling: true)?.replacement
+        }
+        // шт has the keys of "in", which starts one English sentence in thirty; оф those of
+        // the German "ja", гы of "us", ук of "er".
+        for source in [ru, uk] {
+            XCTAssertEqual(completed("шт", on: source), "in", source.id)
+            XCTAssertEqual(completed("Шт", on: source), "In", source.id)
+            // After a number it is the unit, and a mark typed with the Cyrillic layout's own key says so too.
+            for context in ["5 ", "нужно 12 ", "1,5 ", "10-15 "] {
+                XCTAssertNil(completed("шт", on: source, context: context), context)
+            }
+            XCTAssertNil(completed("шт.", on: source), source.id)
+        }
+        XCTAssertNil(completed("шт", on: ru, context: "мне нужно пять "))
+        XCTAssertNil(completed("шт", on: uk, context: "мені треба п'ять "))
+        XCTAssertEqual(completed("оф", on: ru), "ja")
+        XCTAssertNil(completed("оф", on: ru, context: "это их новый "))
+        XCTAssertEqual(completed("гы", on: ru), "us")
+        XCTAssertNil(completed("гы", on: ru, context: "ну ты даёшь, "))
+        XCTAssertEqual(completed("ук", on: ru), "er")
+        XCTAssertEqual(completed("Ук", on: ru), "Er")
+        XCTAssertNil(completed("УК", on: ru))
+        // Units that spell no everyday Latin word stay anywhere.
+        for word in ["кг", "см", "гр", "руб"] { XCTAssertNil(completed(word, on: ru), word) }
     }
 
     func testUkrainianAbbreviationsStay() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian"), pc = try layout("Ukrainian-PC")
-        let words = ["шт", "грн", "кг", "см", "мм", "км", "мл", "тис", "млн", "млрд", "хв", "сек", "год", "вул", "обл",
+        let words = ["грн", "кг", "см", "мм", "км", "мл", "тис", "млн", "млрд", "хв", "сек", "год", "вул", "обл",
                      "пн", "вт", "ср", "чт", "пт", "сб", "нд", "тд", "тп", "шт.", "грн.", "тис.", "вул.", "обл.", "хв."]
         for (source, layouts) in [(uk, [abc, ru, uk]), (pc, [abc, ru, pc])] {
             for word in words {

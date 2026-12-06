@@ -216,7 +216,7 @@
 комп'ютерами
 комп'ютерах
 # Abbreviations as they are written in Ukrainian (see ru-supplemental.txt).
-шт 3000
+шт 5500
 грн 3000
 тис 2000
 млн 4500

@@ -140,7 +140,7 @@ js 1900
 ts 1950
 pc 1900
 # Three-letter abbreviations: files and formats.
-PDF 800
+PDF 400
 PNG 3200
 JPG 3200
 GIF 3200

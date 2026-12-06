@@ -55,7 +55,7 @@ final class WrongLayoutSlipTests: XCTestCase {
         XCTAssertEqual(result?.replacement, "нет")
         XCTAssertEqual(result?.target.id, ru.id)
         // With no word of another layout near, a slip in an everyday word is still corrected.
-        XCTAssertEqual(try completed("выв", on: ru)?.replacement, "вы")
+        XCTAssertEqual(try completed("тты", on: ru)?.replacement, "ты")
     }
 
     func testThreeLettersAreNotASlipInARareTwoLetterToken() throws {

@@ -34,6 +34,17 @@ final class DictionaryTests: XCTestCase {
         for word in german { XCTAssertNotNil(detector.rank(word, languages: [.german]), word) }
     }
 
+    /// The spelling service passes any string in capitals and the pieces around an English
+    /// apostrophe: РЕЬД (HTML) and it'e (it's) are no words.
+    func testTheSpellingServiceIsAskedForWordsAsWritten() {
+        XCTAssertEqual(SystemLexicon.asWritten("РЕЬД"), "Реьд")
+        XCTAssertEqual(SystemLexicon.asWritten("ПРИВЕТ,"), "Привет,")
+        XCTAssertEqual(SystemLexicon.asWritten("iPhone"), "iPhone")
+        XCTAssertEqual(SystemLexicon.asWritten("Ж"), "Ж")
+        XCTAssertNil(SystemLexicon.shared.knows("it'e", language: .english))
+        XCTAssertNotEqual(SystemLexicon.shared.knows("РЕЬД", language: .russian), true)
+    }
+
     func testInternetTermsAndTheirFormsAreListed() {
         let russian = ["логин", "лайки", "репостнуть", "стримеров", "хештегами", "датасетом", "нейросетью", "промпт",
                        "дедлайна", "скриншотов", "фрилансер", "подписчиков", "капчу", "гуглил", "фронтенда", "деплоить"]

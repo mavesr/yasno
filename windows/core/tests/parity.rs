@@ -137,3 +137,28 @@ fn short_text_is_as_often_an_abbreviation_or_an_initial() {
     }
     assert_eq!(f.completed("W.", &f.abc, &f.uk, "").map(|r| r.replacement), Some("Цю".to_string()));
 }
+
+/// Like NSSpellChecker, ISpellChecker passes any string in capitals and checks the pieces
+/// around an apostrophe on their own. A detector asks it for words as written in a sentence.
+struct LenientLexicon;
+
+impl yasno_core::Lexicon for LenientLexicon {
+    fn knows(&self, word: &str, _: yasno_core::Language) -> Option<bool> {
+        let letters: String = word.chars().filter(|c| c.is_alphabetic()).collect();
+        Some(letters == letters.to_uppercase() || word.contains('\''))
+    }
+    fn one_edit_guesses(&self, _: &str, _: yasno_core::Language) -> Vec<String> { Vec::new() }
+}
+
+#[test]
+fn abbreviations_in_capitals_and_contractions_with_a_lenient_spelling_service() {
+    let f = Fx { d: Detector::new(std::sync::Arc::new(LenientLexicon)), ..fx() };
+    assert_eq!(yasno_core::detector::as_written("РЕЬД"), "Реьд");
+    for word in ["HTML", "JSON", "HTTP", "NATO"] {
+        let typed = f.keys(word, &f.abc, &f.ru);
+        f.assert_switches(&typed, &f.ru, word, &f.abc);
+    }
+    for (typed, intended) in [("it'e", "it's"), ("dpn't", "don't")] {
+        assert_eq!(f.completed(typed, &f.abc, &f.ru, "").map(|r| r.replacement), Some(intended.to_string()), "{typed}");
+    }
+}

@@ -35,11 +35,23 @@ public final class SystemLexicon {
 
     private func usable(_ word: String, _ language: Language) -> Bool {
         // The service checks each word of a string separately: им]я would pass as им + я.
+        // It also takes the pieces around an English apostrophe as words (it'e as it + e);
+        // the frequency list has the contractions.
         isEnabled && available.contains(language.rawValue) && word.count <= 64 && WordText.isOrthographicWord(word)
+            && !((language == .english || language == .german) && word.contains(where: WordText.apostrophes.contains))
+    }
+
+    /// A word in capitals is asked as it would be written in a sentence: the service passes any
+    /// string in capitals (РЕЬД, CCCH), and ПРИВЕТ is a word because Привет is.
+    static func asWritten(_ word: String) -> String {
+        let letters = word.filter(\.isLetter)
+        guard letters.count > 1, letters == letters.uppercased(), letters != letters.lowercased() else { return word }
+        return word.prefix(1) + word.dropFirst().lowercased()
     }
 
     /// Nil when the language's spelling dictionary is not installed or the service is off.
     public func knows(_ word: String, language: Language) -> Bool? {
+        let word = Self.asWritten(word)
         guard usable(word, language) else { return nil }
         let key = language.rawValue + "\u{1}" + word
         cacheLock.lock()

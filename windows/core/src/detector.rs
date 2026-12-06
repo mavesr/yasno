@@ -15,6 +15,16 @@ use crate::word_text::{self, canonical, core_and_suffix, is_apostrophe};
 
 /// The number of ranked words in a frequency list.
 pub(crate) const LIST_SIZE: usize = 50_000;
+
+/// A word in capitals as it would be written in a sentence: ПРИВЕТ is a word because Привет is.
+pub fn as_written(word: &str) -> String {
+    let letters: String = word.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.chars().count() < 2 || letters != letters.to_uppercase() || letters == letters.to_lowercase() {
+        return word.to_string();
+    }
+    let mut chars = word.chars();
+    chars.next().map_or(String::new(), |first| first.to_string() + &chars.as_str().to_lowercase())
+}
 /// The rank of the 1,000th most common word.
 pub(crate) const EVERYDAY_RANK: u32 = 1_000;
 /// The score of a dictionary word ranked within the 1,000 most common.
@@ -220,7 +230,15 @@ impl Detector {
     /// spelling service knows (песках, українці).
     pub(crate) fn knows_form(&self, word: &str, languages: &[Language]) -> bool {
         let lower = canonical(&word.to_lowercase());
-        languages.iter().any(|l| self.storage.forms[l].contains(&lower)) || self.lexicon.knows_any(word, languages)
+        if languages.iter().any(|l| self.storage.forms[l].contains(&lower)) { return true; }
+        // The spelling service passes any string in capitals (РЕЬД, CCCH): ask for the word as
+        // written in a sentence. It also takes the pieces around an English apostrophe as words
+        // (it'e as it + e); the frequency list has the contractions.
+        let written = as_written(word);
+        let apostrophe = word.chars().any(word_text::is_apostrophe);
+        let asked: Vec<Language> = languages.iter().copied()
+            .filter(|l| !(apostrophe && matches!(l, Language::English | Language::German))).collect();
+        self.lexicon.knows_any(&written, &asked)
     }
 
     /// The word is listed with exactly these capitals (PDF, iPhone).

@@ -32,8 +32,11 @@ final class AbbreviationTests: XCTestCase {
                 let result = detector.suggest(typed, source: source, layouts: layouts)
                 XCTAssertEqual(result?.replacement, word, "\(typed) on \(source.id)")
                 XCTAssertEqual(result?.target.id, abc.id, "\(typed) on \(source.id)")
-                XCTAssertEqual(detector.suggestCompleted(typed, source: source, layouts: layouts, preferredTargetID: source.id,
-                                                         correctSpelling: true)?.replacement, word, "\(typed) on \(source.id)")
+                let completed = detector.suggestCompleted(typed, source: source, layouts: layouts, preferredTargetID: source.id,
+                                                          correctSpelling: true)?.replacement
+                // іід, the keys of ssl on the Ukrainian PC layout, is one neighbouring key from від,
+                // one of the most common words: a close call, left as typed.
+                if typed == "іід" { XCTAssertNil(completed, typed) } else { XCTAssertEqual(completed, word, "\(typed) on \(source.id)") }
             }
         }
     }
@@ -117,6 +120,32 @@ final class AbbreviationTests: XCTestCase {
         XCTAssertNil(completed("УК", on: ru))
         // Units that spell no everyday Latin word stay anywhere.
         for word in ["кг", "см", "гр", "руб"] { XCTAssertNil(completed(word, on: ru), word) }
+        // The Ukrainian ше, ін and ги have the keys of "it", "by" and "us".
+        XCTAssertEqual(completed("ше", on: uk), "it")
+        XCTAssertNil(completed("ше", on: uk, context: "він "))
+        XCTAssertEqual(completed("ін", on: uk), "by")
+        XCTAssertNil(completed("ін", on: uk, context: "та "))
+        XCTAssertNil(completed("ін.", on: uk))
+        XCTAssertEqual(completed("ги", on: uk), "us")
+    }
+
+    func testAShortLatinWordWithTheKeysOfAnEverydayCyrillicWordFollowsTheSentence() throws {
+        let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
+        func completed(_ word: String, context: String = "", remembered: KeyboardLayout) -> String? {
+            detector.suggestCompleted(word, source: abc, layouts: [abc, ru, uk], preferredTargetID: remembered.id,
+                                      context: context, correctSpelling: true)?.replacement
+        }
+        // vs has the keys of мы and ми, ye those of ну.
+        XCTAssertEqual(completed("vs", remembered: ru), "мы")
+        XCTAssertEqual(completed("Vs", remembered: ru), "Мы")
+        XCTAssertEqual(completed("vs", remembered: uk), "ми")
+        XCTAssertEqual(completed("ye", remembered: ru), "ну")
+        XCTAssertEqual(completed("vs", context: "Вчера ", remembered: ru), "мы")
+        // Inside an English sentence they are what they say.
+        for context in ["Real Madrid ", "compare React ", "it was Alien "] {
+            XCTAssertNil(completed("vs", context: context, remembered: ru), context)
+        }
+        XCTAssertNil(completed("ye", context: "hear ", remembered: ru))
     }
 
     func testUkrainianAbbreviationsStay() throws {

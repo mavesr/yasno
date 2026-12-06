@@ -34,9 +34,10 @@ final class LayoutOrTypoTests: XCTestCase {
 
     func testALikelySlipIsNotReadAsARareWordOfAnotherLayout() throws {
         let ru = try layout("Russian")
-        // ссем is «всем» with the neighbouring key; the same keys spell the rare "cctv".
+        // ссем is «всем» with the neighbouring key, афкт is «факт» with two letters swapped;
+        // the same keys spell the rare "cctv" and "farn".
         // Alone it is left as typed, in a Russian sentence it is corrected.
-        for (typed, intended) in [("ссем", "всем"), ("огду", "году")] {
+        for (typed, intended) in [("ссем", "всем"), ("афкт", "факт")] {
             XCTAssertNil(try completed(typed, on: ru), typed)
             let result = try completed(typed, on: ru, context: "я это уже говорил ")
             XCTAssertEqual(result?.replacement, intended, typed)
@@ -48,12 +49,12 @@ final class LayoutOrTypoTests: XCTestCase {
 
     func testTheSentenceSoFarDecidesACloseCall() throws {
         let ru = try layout("Russian")
-        // зуук: «звук» with a slip, or "peer".
-        XCTAssertEqual(try completed("зуук", on: ru)?.replacement, "peer")
-        XCTAssertEqual(try completed("зуук", on: ru, context: "я не слышу этот ")?.replacement, "звук")
+        // игпы: «игры» with a slip, or "bugs".
+        XCTAssertEqual(try completed("игпы", on: ru)?.replacement, "bugs")
+        XCTAssertEqual(try completed("игпы", on: ru, context: "мы купили новые ")?.replacement, "игры")
         // A common word of the other layout still wins inside a sentence.
-        XCTAssertEqual(try completed("рфму", on: ru, context: "я не слышу этот ")?.replacement, "have")
-        XCTAssertEqual(try completed("зуук", on: ru, context: "ask a ")?.replacement, "peer")
+        XCTAssertEqual(try completed("рфму", on: ru, context: "мы купили новые ")?.replacement, "have")
+        XCTAssertEqual(try completed("игпы", on: ru, context: "ask a ")?.replacement, "bugs")
     }
 
     func testCommonEnglishWordsSwitchWhileTheyAreTyped() throws {
@@ -66,7 +67,7 @@ final class LayoutOrTypoTests: XCTestCase {
             XCTAssertTrue(detector.maySuggestWhileTyping(typed, source: ru, layouts: active, spellingAware: true), typed)
         }
         // A close call waits for the end of the word.
-        for typed in ["ссем", "зуук"] {
+        for typed in ["ссем", "игпы"] {
             XCTAssertNil(detector.suggestWhileTyping(typed, source: ru, layouts: active, preferredTargetID: ru.id,
                                                      spellingAware: true), typed)
             XCTAssertFalse(detector.maySuggestWhileTyping(typed, source: ru, layouts: active, spellingAware: true), typed)

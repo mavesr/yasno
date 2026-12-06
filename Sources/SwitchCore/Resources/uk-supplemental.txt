@@ -240,3 +240,13 @@
 тд 4500
 тп 4500
 РФ 4500
+# Words whose keys spell one of the most common English words (it, by, us) rank beyond
+# 5000, so that those are still read; inside a Ukrainian sentence they stay.
+-ше
+ше 9000
+-ін
+ін 9000
+-ги
+ги 9000
+# ГШ has the keys of "ui" and stays as typed in capitals without being listed.
+-гш

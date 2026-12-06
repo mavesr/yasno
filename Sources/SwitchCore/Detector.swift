@@ -45,30 +45,30 @@ public final class Detector {
         var sortedRanks: [Language: [Int32]] = [:]
         for language in Language.allCases {
             var words: [String: Int] = [:]
-            words.reserveCapacity(50_000)
-            let native: Set<String>?
-            if language == .russian || language == .ukrainian {
-                let url = Bundle.module.url(forResource: language.rawValue + "-native", withExtension: "txt", subdirectory: "Resources")
-                native = Set((url.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "").split(separator: "\n").map(String.init))
-            } else { native = nil }
+            words.reserveCapacity(60_000)
+            var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = [], added: Set<String> = []
+            // The list scripts/build-dictionaries.py builds: one word on a line, the most
+            // common first. The line number is the rank, and what lies beyond the fifty
+            // thousandth line ranks with it. A word written with capitals beyond its first
+            // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
             if let url = Bundle.module.url(forResource: language.rawValue, withExtension: "txt", subdirectory: "Resources"),
                let text = try? String(contentsOf: url, encoding: .utf8) {
                 for (index, line) in text.split(separator: "\n").enumerated() {
-                    if let raw = line.split(separator: " ").first {
-                        let word = String(raw).lowercased()
-                        if Self.hasNativeLetters(word, language: language), native?.contains(word) ?? true {
-                            words[word] = index + 1
-                        }
+                    let listed = String(line), word = listed.lowercased()
+                    guard Self.hasNativeLetters(word, language: language), words[word] == nil else { continue }
+                    words[word] = min(index + 1, 50_000)
+                    if word != listed, listed.dropFirst().contains(where: \.isUppercase) {
+                        cased.insert(listed)
+                        if listed == listed.uppercased() { capitals.insert(word) }
                     }
                 }
             }
-            // Small, authored additions cover everyday vocabulary missing from subtitles.
-            // A line may give a rank: short tech words (ios, app) must rank as common to
-            // convert from three keys, where rarer matches are mostly accidents.
+            // Small, authored additions and corrections. A line may give a rank: short
+            // tech words (ios, app) must rank as common to convert from three keys, where
+            // rarer matches are mostly accidents.
             // Supplemental lines load after the base list, so a removal applies to it.
             // A word listed with capitals beyond its first letter is also spelled that way
             // (PDF, РФ, iPhone). A line that starts with # is a comment.
-            var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = [], added: Set<String> = []
             if let url = Bundle.module.url(forResource: language.rawValue + "-supplemental", withExtension: "txt", subdirectory: "Resources"),
                let text = try? String(contentsOf: url, encoding: .utf8) {
                 for line in text.split(separator: "\n") where !line.hasPrefix("#") {
@@ -78,7 +78,12 @@ public final class Detector {
                     // "-word" drops a listed word that is mostly typed by accident
                     // in another layout: German 'nen is "тут" typed on ABC.
                     if listed.hasPrefix("-") {
-                        words.removeValue(forKey: String(listed.dropFirst())); added.remove(String(listed.dropFirst())); continue
+                        let removed = String(listed.dropFirst())
+                        words.removeValue(forKey: removed); added.remove(removed)
+                        if capitals.remove(removed) != nil || cased.contains(where: { $0.lowercased() == removed }) {
+                            cased = cased.filter { $0.lowercased() != removed }
+                        }
+                        continue
                     }
                     guard Self.hasNativeLetters(listed, language: language) else { continue }
                     let word = listed.lowercased()
@@ -116,7 +121,10 @@ public final class Detector {
 
     public func rank(_ word: String, languages: [Language]) -> Int? {
         let lower = WordText.canonical(word.lowercased())
-        return rankLowercased(lower, languages: languages)
+        if let rank = rankLowercased(lower, languages: languages) { return rank }
+        // Russian is mostly written without ё, and so are the words of its list: ёлка is елка.
+        guard languages.contains(.russian), lower.contains("ё") else { return nil }
+        return rankLowercased(lower.replacingOccurrences(of: "ё", with: "е"), languages: [.russian])
     }
 
     func rankLowercased(_ lower: String, languages: [Language]) -> Int? {
@@ -146,9 +154,11 @@ public final class Detector {
 
     /// The frequency list has the word a layout suggestion stands for. The spelling service
     /// and the compound rule also accept words it lacks.
-    func isListed(_ suggestion: Suggestion) -> Bool {
-        rank(suggestion.replacement, languages: suggestion.target.languages) != nil
-            || rank(WordText.coreAndSuffix(suggestion.replacement).core, languages: suggestion.target.languages) != nil
+    func isListed(_ suggestion: Suggestion) -> Bool { isListed(suggestion, languages: suggestion.target.languages) }
+
+    func isListed(_ suggestion: Suggestion, languages: [Language]) -> Bool {
+        rank(suggestion.replacement, languages: languages) != nil
+            || rank(WordText.coreAndSuffix(suggestion.replacement).core, languages: languages) != nil
     }
 
     /// Frequency corpora miss compounds such as app + store and screen + shot.
@@ -207,6 +217,13 @@ public final class Detector {
     static func followsNumber(_ context: String) -> Bool {
         guard let last = context.split(whereSeparator: \.isWhitespace).last else { return false }
         return last.contains(where: \.isNumber) && !last.contains(where: \.isLetter)
+    }
+
+    /// The last word of the sentence so far is written in the alphabet of `layout`.
+    static func followsWord(writtenFor layout: KeyboardLayout, _ context: String) -> Bool {
+        let sentence = String(context.reversed().prefix(while: { !".!?\n".contains($0) }).reversed())
+        guard let last = sentence.split(whereSeparator: \.isWhitespace).last(where: { $0.contains(where: \.isLetter) }) else { return false }
+        return last.unicodeScalars.contains { (0x400...0x4ff).contains($0.value) } == isCyrillic(layout)
     }
 
     /// Nearby completed words resolve language ambiguity; no persistent input history.
@@ -460,8 +477,15 @@ public final class Detector {
         }
         // The spelling service knows inflections the frequency list lacks (песках,
         // aufgetretene). Asked only once some conversion is on the table: it is slow.
+        // Such a form stays, unless the same keys give a common word of the other Cyrillic
+        // layout: билі is a form of било, and far more often были typed on the Ukrainian layout.
+        var rareForm = false
         if !manual, !candidates.isEmpty, sourceRank == nil, baseWord.count >= 4,
-           SystemLexicon.shared.knows(baseWord, languages: validLanguages) { return nil }
+           SystemLexicon.shared.knows(baseWord, languages: validLanguages) {
+            candidates.removeAll { !(Self.isCyrillic(source) && Self.isCyrillic($0.target) && $0.score >= Self.commonWordScore) }
+            if candidates.isEmpty { return nil }
+            rareForm = true
+        }
         // Between RU and UK the same keys spell both languages: a name or form missing
         // from the list (Анатолій) stays when the sentence so far is in the source language.
         // Not a word that is one of the most common in the other language: on the Apple
@@ -469,7 +493,7 @@ public final class Detector {
         // установі, версию → версію), so the context looks Ukrainian, yet єтот is этот.
         if !manual, sourceRank == nil, Self.isCyrillic(source),
            candidates.contains(where: { Self.isCyrillic($0.target) }),
-           !candidates.contains(where: { Self.isCyrillic($0.target) && $0.score >= Self.everydayWordScore }),
+           rareForm || !candidates.contains(where: { Self.isCyrillic($0.target) && $0.score >= Self.everydayWordScore }),
            contextPreference(context, targets: [source] + candidates.map(\.target)) == source.id {
             candidates.removeAll { Self.isCyrillic($0.target) }
         }
@@ -495,13 +519,10 @@ public final class Detector {
             }
             return nil
         }
-        if !manual, sourceRank != nil,
-           source.languages.contains(where: { $0 == .russian || $0 == .ukrainian }) {
-            let original = Suggestion(original: word, replacement: word, target: source, score: 0)
-            let contextual = contextualPreference(context, candidates: candidates + [original])
-            if contextual == source.id { return nil }
-            if baseWord.count >= 4, contextual != best.target.id { return nil }
-        }
+        // A rare short word of the typed layout stays inside a sentence in its language,
+        // after a word in its alphabet: шт after «мне нужно пять», vs after "Real Madrid".
+        if !manual, sourceRank != nil, Self.followsWord(writtenFor: source, context),
+           contextPreference(context, targets: candidates.map(\.target) + [source]) == source.id { return nil }
         if !manual, let sourceRank,
            let targetRank = rank(best.replacement, languages: best.target.languages),
            (targetRank > 2_000 || Double(sourceRank) / Double(targetRank) < (short ? 40 : 20)) { return nil }
@@ -833,7 +854,6 @@ public final class Detector {
         let source: KeyboardLayout
         private var weight: Double?
         private var any: Bool?
-        private var common: Bool?
 
         init(word: String, source: KeyboardLayout) { self.word = word; self.source = source }
 
@@ -854,24 +874,16 @@ public final class Detector {
             // A symbol at the end that the other layout turns into a letter is no suffix of a native word.
             let suffix = WordText.coreAndSuffix(word).suffix
             guard suffix.isEmpty || result.replacement.hasSuffix(suffix) else { return false }
-            let crossScript = Detector.isCyrillic(source) != Detector.isCyrillic(result.target)
-            // The start of a longer word: any common native word the spelling engine could
-            // repair it to wins. Rare neighbours outside its 20k ceiling (bpex → apex/bex)
-            // must not defeat two common target completions.
-            if !exact {
-                if common == nil {
-                    common = detector.hasNativeSpellingAlternative(word, source: source, replacement: result.replacement, maxRank: 20_000)
-                }
-                if common == true { return true }
-            } else {
+            if exact {
                 // The user's own word is what they meant; capitals are typed on purpose.
                 let letters = word.filter(\.isLetter)
                 if result.score >= Detector.exceptionScore || (letters.count > 1 && letters == letters.uppercased()) { return false }
             }
-            // The two Cyrillic layouts share most keys: any native neighbour leaves the word alone.
-            if !crossScript {
+            // The two Cyrillic layouts share most keys: while the word may still grow, a native
+            // word one slip away leaves it alone, and its end decides.
+            if Detector.isCyrillic(source) == Detector.isCyrillic(result.target) {
                 guard exact else { return false }
-                if any == nil { any = detector.hasNativeSpellingAlternative(word, source: source, replacement: result.replacement) }
+                if any == nil { any = detector.nativeSlipWeight(word, source: source, replacement: result.replacement, shortest: 4) > 0 }
                 return any == true
             }
             let slip = slipWeight(result, suffix: suffix, detector: detector)
@@ -881,7 +893,8 @@ public final class Detector {
             // A rare word is as often the start of a misspelt native one (abitr… for arbitrary
             // has the keys of фишек): its end decides, or a pause.
             if exact, !complete, result.score < Detector.commonWordScore { return true }
-            // For the start of a word, the likeliest word that begins so stands for the layout.
+            // For the start of a word, the likeliest word that begins so stands for the layout:
+            // bpex starts изучения and is one unlikely slip from apex.
             let frequency = exact ? detector.layoutFrequency(result)
                 : detector.bestRank(startingWith: WordText.canonical(result.replacement.lowercased()),
                                     languages: result.target.languages).map { 1 / Double($0) } ?? 0

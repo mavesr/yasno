@@ -208,12 +208,11 @@ final class ReportedWordTests: XCTestCase {
         }
         XCTAssertNil(detector.suggestWhileTyping("bpex", source: abc, layouts: active,
             ignored: ["bpex"], preferredTargetID: ru.id))
-        // Unlike bpex's rare apex/bex neighbors, rjul can be a repairable
-        // English typo for Raul. Keep that ambiguity while spelling is enabled.
-        XCTAssertEqual(detector.suggestWhileTyping("rjul", source: abc, layouts: active,
-            preferredTargetID: ru.id, spellingAware: false)?.replacement, "когд")
-        XCTAssertNil(detector.suggestWhileTyping("rjul", source: abc, layouts: active,
-            preferredTargetID: ru.id, spellingAware: true))
+        // rjul starts когда, one of the most common words, and is one unlikely slip from Raul.
+        for spelling in [false, true] {
+            XCTAssertEqual(detector.suggestWhileTyping("rjul", source: abc, layouts: active,
+                preferredTargetID: ru.id, spellingAware: spelling)?.replacement, "когд")
+        }
     }
 
     func testSingleLetterWordsAndManualRoundTrips() throws {

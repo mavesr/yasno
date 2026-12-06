@@ -1,0 +1,7 @@
+# Words of two or three letters the Hunspell dictionary lacks; see allow-en.txt.
+# Colloquial German.
+ne nem ner wär nix seh geb hm hä häh hmm och oje ups uff mhm mmh oha ehm bäh bla jo ey hey ok ma
+# Abbreviations as they are written without their period: bzw., usw., ca., Nr., z. B.
+bzw usw ca nr vgl ggf zb mio mrd dr st sog etc wg lg mfg vg kp
+# Names the dictionary also has as abbreviations (ROM, PISA).
+rom pisa

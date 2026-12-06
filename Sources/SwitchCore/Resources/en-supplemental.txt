@@ -126,7 +126,7 @@ might've 12000
 AI 1500
 ID 1800
 IP 1800
-OS 1900
+OS 1500
 QA 1900
 ML 1950
 PM 1900
@@ -135,10 +135,18 @@ IT
 OK 60
 AM
 US
+# UI and PC are left without capitals: ГШ and ЗС are abbreviations themselves.
+-ui
 ui 1900
 js 1900
 ts 1950
 pc 1900
+# Short words whose keys spell one of the most common Russian and Ukrainian words (мы, ну)
+# rank beyond 5000, so that those are still read: inside an English sentence they stay.
+-vs
+vs 6000
+-ye
+ye 6000
 # Three-letter abbreviations: files and formats.
 PDF 400
 PNG 3200

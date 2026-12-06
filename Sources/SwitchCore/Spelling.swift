@@ -13,11 +13,10 @@ extension Detector {
             // Capitals are typed on purpose and never respelled: ТАЕ is NFT, not a slip in ТАК.
             let letters = word.filter(\.isLetter)
             if letters.count > 1, letters == letters.uppercased() { return layout }
-            // The two Cyrillic layouts share most keys and are not weighed: there a native
-            // neighbour of a word of four letters or more is enough (єто is это).
+            // The two Cyrillic layouts share most keys, and three letters typed in the other
+            // one are next to many words here: єто is это, whatever хто is.
             let crossScript = Self.isCyrillic(source) != Self.isCyrillic(layout.target)
-            let slip = crossScript ? nativeSlipWeight(word, source: source, replacement: layout.replacement)
-                : (hasNativeSpellingAlternative(word, source: source, replacement: layout.replacement) ? 1 : 0)
+            let slip = nativeSlipWeight(word, source: source, replacement: layout.replacement, shortest: crossScript ? 2 : 4)
             guard slip > 0 else { return layout }
             // The text is a word of another layout and one slip away from a native word.
             // The sentence so far decides, then the layout the user chose last.
@@ -30,24 +29,28 @@ extension Detector {
             if layout.score >= Self.patternScore {
                 return Self.isExplicitAddress(layout.replacement) || FileName.recognizes(layout.replacement) ? layout : native()
             }
-            // Between the alphabets the likelier reading wins. Cyrillic text that spells a
-            // common Latin word (рфму: have) is that word, whatever rare word is one letter
-            // away (раму); a rare Latin word next to a common native one is a slip (ссем: всем,
-            // not cctv). The remembered layout is always a Cyrillic one, so it cannot speak
-            // for a Latin word.
-            if crossScript {
-                // A listed Latin term is written inside a Cyrillic sentence as readily as at
-                // its start (скинь мне pdf); other Latin words less so, and a Cyrillic word
-                // inside a Latin sentence is rare.
-                let inSentence = !Self.isCyrillic(source) ? 1
-                    : (isAuthored(layout) ? Self.layoutOverSlip : Self.layoutOverSlipInSentence)
-                let weight = layoutFrequency(layout) * (contextual == source.id ? inSentence : Self.layoutOverSlip)
-                if weight >= slip { return layout }
-                // Outside a sentence of the typed language a close call is left as typed:
-                // respelling a word that was meant for the other layout is worse than leaving a slip.
-                return contextual == source.id || slip >= weight * Self.slipOverLayoutToRespell ? native() : nil
+            // The likelier reading wins. Cyrillic text that spells a common Latin word (рфму:
+            // have) is that word, whatever rare word is one letter away (раму); a rare Latin
+            // word next to a common native one is a slip (ссем: всем, not cctv). The
+            // remembered layout is always a Cyrillic one, so it cannot speak for a Latin word.
+            // A listed Latin term is written inside a Cyrillic sentence as readily as at its
+            // start (скинь мне pdf); other Latin words less so, and a Cyrillic word inside a
+            // Latin sentence is rare.
+            var inSentence = !Self.isCyrillic(source) ? 1
+                : (isAuthored(layout) ? Self.layoutOverSlip : Self.layoutOverSlipInSentence)
+            if !crossScript {
+                // Russian typed on the Ukrainian layout looks almost right (спасібо, билі, єтот)
+                // and is weighed the same way. Inside a sentence of the typed language a word of
+                // the other one is rare, and a word both spell alike belongs to the sentence:
+                // люді there is люди with a slip.
+                if contextual == source.id, isListed(layout, languages: source.languages) { return native() }
+                inSentence = Self.otherCyrillicOverSlipInSentence
             }
-            return contextual == source.id ? native() : nil
+            let weight = layoutFrequency(layout) * (contextual == source.id ? inSentence : Self.layoutOverSlip)
+            if weight >= slip { return layout }
+            // Outside a sentence of the typed language a close call is left as typed:
+            // respelling a word that was meant for the other layout is worse than leaving a slip.
+            return contextual == source.id || slip >= weight * Self.slipOverLayoutToRespell ? native() : nil
         }
         guard correctSpelling else { return nil }
         return suggestSpelling(word, source: source, layouts: layouts, ignored: ignored,
@@ -59,6 +62,9 @@ extension Detector {
     /// sentence of the typed language the wrong layout is less likely.
     static let layoutOverSlip = 20.0
     static let layoutOverSlipInSentence = 4.0
+    /// The same for a word of the other Cyrillic layout inside a sentence that is clearly in
+    /// the language of the typed one: there нічего is нічого far more often than ничего.
+    static let otherCyrillicOverSlipInSentence = 0.02
     /// While the word is typed it may still grow in many ways, and switching a native word in
     /// the middle is worse than waiting for its end: only a clear case switches early.
     static let layoutOverSlipWhileTyping = 0.2
@@ -75,18 +81,12 @@ extension Detector {
         suggestion.score < Self.termScore && !isListed(suggestion) ? 1e-6 : Self.frequency(of: suggestion)
     }
 
-    func hasNativeSpellingAlternative(_ word: String, source: KeyboardLayout, replacement: String,
-                                      maxRank: Int = .max) -> Bool {
-        guard let core = slipCore(word, source: source, replacement: replacement, shortest: 4) else { return false }
-        return hasSpellingNeighbor(core, languages: source.languages, maxRank: maxRank)
-    }
-
     /// The likeliest native word one slip away from `word`, as its frequency times the
     /// likelihood of that slip; 0 when there is none. Two or three letters are next to
     /// too many words (вты to ты, вы, втык) to count a key from across the keyboard:
     /// there only a neighbouring key, a doubled, dropped or swapped letter is a slip.
-    func nativeSlipWeight(_ word: String, source: KeyboardLayout, replacement: String) -> Double {
-        guard let core = slipCore(word, source: source, replacement: replacement, shortest: 2) else { return 0 }
+    func nativeSlipWeight(_ word: String, source: KeyboardLayout, replacement: String, shortest: Int = 2) -> Double {
+        guard let core = slipCore(word, source: source, replacement: replacement, shortest: shortest) else { return 0 }
         let floor = core.count < 4 ? Self.naturalSlip : 0
         var best = 0.0
         visitSpellingNeighbors(core, languages: source.languages) { text, rank in
@@ -274,13 +274,14 @@ extension Detector {
     /// right one. A sentence starts in the wrong layout far more often than it goes on in
     /// it. Inside a sentence of the typed language a slip is a native one, or a word the
     /// list lacks: рупр there is рупор, not "heh" with a neighbouring key.
-    /// Three letters at the start of a sentence are as often an abbreviation (ttf, rft).
+    /// Three letters are as often an abbreviation no list has (ttf, rft): a slip is read
+    /// into them only when the sentence so far is in the language of the other layout.
     func wrongLayoutPrior(source: KeyboardLayout, target: KeyboardLayout, context: String, length: Int) -> Double {
-        guard Self.isInsideSentence(context) else { return length >= 4 ? 0.2 : 0.05 }
+        guard Self.isInsideSentence(context) else { return length >= 4 ? 0.2 : 0 }
         switch contextPreference(context, targets: [source, target]) {
         case source.id: return 0
         case target.id: return 1
-        default: return 0.05
+        default: return length >= 4 ? 0.05 : 0
         }
     }
 
@@ -445,16 +446,6 @@ extension Detector {
             }
             buffer.remove(at: index)
         }
-    }
-
-    private func hasSpellingNeighbor(_ word: String, languages: [Language], maxRank: Int) -> Bool {
-        var found = false
-        visitSpellingNeighbors(word, languages: languages) { _, rank in
-            guard rank <= maxRank else { return false }
-            found = true
-            return true
-        }
-        return found
     }
 
     private func spellingNeighbors(_ word: String, languages: [Language]) -> [String: Int] {

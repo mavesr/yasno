@@ -14,3 +14,6 @@ entwickler
 -tot
 # English in German subtitles, without its apostrophe.
 -theres
+# PC is left without capitals: ЗС is an abbreviation itself.
+-pc
+pc 2900

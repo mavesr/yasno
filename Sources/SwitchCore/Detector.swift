@@ -13,6 +13,12 @@ public final class Detector {
         let ranks: [Language: [String: Int]]
         let sortedWords: [Language: [String]]
         let counts: [Language: Int]
+        /// Spellings listed with capitals beyond the first letter (PDF, iPhone).
+        let spellings: [Language: Set<String>]
+        /// The lowercased abbreviations: words listed in capitals with a rank (pdf, рф).
+        let acronyms: [Language: Set<String>]
+        /// The listed terms written with a digit (mp3, sha256), lowercased.
+        let terms: [Language: Set<String>]
     }
     private static let shared = loadStorage()
     // One reference per instance: hot loops then avoid the static once-check on every lookup.
@@ -27,6 +33,9 @@ public final class Detector {
         var ranks: [Language: [String: Int]] = [:]
         var sortedWords: [Language: [String]] = [:]
         var counts: [Language: Int] = [:]
+        var spellings: [Language: Set<String>] = [:]
+        var acronyms: [Language: Set<String>] = [:]
+        var terms: [Language: Set<String>] = [:]
         for language in Language.allCases {
             var words: [String: Int] = [:]
             words.reserveCapacity(50_000)
@@ -50,26 +59,42 @@ public final class Detector {
             // A line may give a rank: short tech words (ios, app) must rank as common to
             // convert from three keys, where rarer matches are mostly accidents.
             // Supplemental lines load after the base list, so a removal applies to it.
+            // A word listed with capitals beyond its first letter is also spelled that way
+            // (PDF, РФ, iPhone). A line that starts with # is a comment.
+            var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = []
             if let url = Bundle.module.url(forResource: language.rawValue + "-supplemental", withExtension: "txt", subdirectory: "Resources"),
                let text = try? String(contentsOf: url, encoding: .utf8) {
-                for line in text.split(separator: "\n") {
+                for line in text.split(separator: "\n") where !line.hasPrefix("#") {
                     let fields = line.split(separator: " ")
                     guard let first = fields.first else { continue }
-                    let word = String(first)
+                    let listed = String(first)
                     // "-word" drops a listed word that is mostly typed by accident
                     // in another layout: German 'nen is "тут" typed on ABC.
-                    if word.hasPrefix("-") { words.removeValue(forKey: String(word.dropFirst())); continue }
-                    guard Self.hasNativeLetters(word, language: language) else { continue }
-                    if let authored = fields.dropFirst().first.flatMap({ Int($0) }) {
+                    if listed.hasPrefix("-") { words.removeValue(forKey: String(listed.dropFirst())); continue }
+                    guard Self.hasNativeLetters(listed, language: language) else { continue }
+                    let word = listed.lowercased()
+                    let authored = fields.dropFirst().first.flatMap { Int($0) }
+                    if listed.dropFirst().contains(where: \.isUppercase) {
+                        cased.insert(listed)
+                        // With a rank it is an abbreviation; without one a word that is
+                        // also written in capitals (IT, OK, HTML).
+                        if authored != nil, listed == listed.uppercased() { capitals.insert(word) }
+                    }
+                    if word.contains(where: \.isNumber) { digits.insert(word) }
+                    if let authored {
                         words[word] = min(words[word] ?? .max, authored)
                     } else if words[word] == nil { words[word] = 10_000 }
                 }
             }
+            spellings[language] = cased
+            acronyms[language] = capitals
+            terms[language] = digits
             ranks[language] = words
             sortedWords[language] = words.keys.sorted()
             counts[language] = words.count
         }
-        return Storage(ranks: ranks, sortedWords: sortedWords, counts: counts)
+        return Storage(ranks: ranks, sortedWords: sortedWords, counts: counts, spellings: spellings, acronyms: acronyms,
+                       terms: terms)
     }
 
     /// Read-only word → frequency rank table, for validation tools that need to
@@ -88,6 +113,16 @@ public final class Detector {
             if let rank = storage.ranks[language]?[lower], best.map({ rank < $0 }) ?? true { best = rank }
         }
         return best
+    }
+
+    /// The word is listed with exactly these capitals (PDF, iPhone).
+    func isListedSpelling(_ word: String, languages: [Language]) -> Bool {
+        languages.contains { storage.spellings[$0]?.contains(word) == true }
+    }
+
+    /// An abbreviation listed in capitals; `lower` is lowercased.
+    func isAcronym(_ lower: String, languages: [Language]) -> Bool {
+        languages.contains { storage.acronyms[$0]?.contains(lower) == true }
     }
 
     /// Frequency corpora miss compounds such as app + store and screen + shot.
@@ -286,9 +321,14 @@ public final class Detector {
         guard !ignored.contains(word.lowercased()) else { return nil }
         if !manual, let exception = suggestException(word, source: source, layouts: layouts, ignored: ignored,
                                                      preferredTargetID: preferredTargetID, context: context) { return exception }
-        if rank(word, languages: source.languages) == nil,
-           let address = suggestAddress(word, source: source, layouts: layouts),
-           manual || !isValidNativeText(word, source: source) { return address }
+        if rank(word, languages: source.languages) == nil {
+            if let address = suggestAddress(word, source: source, layouts: layouts),
+               manual || !isValidNativeText(word, source: source) { return address }
+            // A file name is complete only with its extension: ашдуюзв is not file.pdf yet.
+            if !manual, !live, let file = suggestFileName(word, source: source, layouts: layouts),
+               !isValidNativeText(word, source: source) { return file }
+        }
+        if !manual, word.contains(where: \.isNumber) { return suggestTermWithDigits(word, source: source, layouts: layouts) }
         guard (manual ? 1...128 : 1...64).contains(word.count),
               !word.contains(where: { $0.isNumber }),
               !word.contains(where: { "@/_=".contains($0) }) else { return nil }
@@ -309,13 +349,13 @@ public final class Detector {
         if !manual, let sourceRank, sourceRank <= 5_000 || baseWord.count >= 4 { return nil }
         // Avoid touching code identifiers and acronyms. Title case remains supported.
         // A finished word in capitals (HFCNDJHS → РАСТВОРЫ) may convert when it spells a
-        // dictionary word; shorter capitals are usually acronyms.
+        // dictionary word; shorter capitals are usually acronyms. Those, and capitals inside
+        // a word, convert only into a spelling listed with exactly these capitals
+        // (ЗВА → PDF, шЗрщту → iPhone), and only once the word is complete.
         let capitals = letters.count > 1 && letters == letters.uppercased()
         let capitalWord = capitals && !live && letters.count >= 4
-        if !manual {
-            if capitals && !capitalWord { return nil }
-            if !capitals && letters.dropFirst().contains(where: \.isUppercase) { return nil }
-        }
+        let unusualCapitals = !manual && (capitals ? !capitalWord : letters.dropFirst().contains(where: \.isUppercase))
+        if unusualCapitals && live { return nil }
 
         var candidates: [Suggestion] = []
         for target in layouts where target.id != source.id {
@@ -339,14 +379,27 @@ public final class Detector {
                 // Never for an unfinished word: Павлови is the start of Павловичу, not Павловы.
                 candidateRank = 30_000
             } else { continue }
+            // The word the rank belongs to: le in le, (дуб) is two letters, not three.
+            let judged = typedSymbols && rank(converted, languages: target.languages) == nil ? convertedCore : converted
             if !manual {
                 let outputLetters = converted.filter(\.isLetter)
                 let outputCapitals = outputLetters.count > 1 && outputLetters == outputLetters.uppercased()
-                if outputCapitals && !(capitalWord && dictionaryRank.map { $0 <= 20_000 } == true) { continue }
-                if !outputCapitals && outputLetters.dropFirst().contains(where: \.isUppercase) { continue }
+                let listed = isListedSpelling(judged, languages: target.languages)
+                if unusualCapitals && !listed { continue }
+                if outputCapitals && !listed && !(capitalWord && dictionaryRank.map { $0 <= 20_000 } == true) { continue }
+                if !outputCapitals && !listed && outputLetters.dropFirst().contains(where: \.isUppercase) { continue }
+                // The same keys spell a word of the typed layout (дуб, шею) or a foreign word
+                // and a punctuation mark (le, and it.): the word as typed is meant.
+                if typedSymbols, sourceRank != nil || SystemLexicon.shared.knows(baseWord, languages: validLanguages) { continue }
+                // One letter and a mark (еж → t;) only for a letter that is a word: z^ is я,.
+                if judged.count == 1, !Self.isOneLetterWord(judged, in: target.languages) { continue }
             }
             let apostropheWord = target.languages.contains(.ukrainian) && converted.contains(where: { WordText.apostrophes.contains($0) }) && WordText.isOrthographicWord(converted)
-            let maxRank = manual || apostropheWord ? 50_000 : (word.count == 2 ? 2_000 : (word.count == 3 ? 4_000 : 50_000))
+            // Marks typed with keys that are letters here (le, from дуб) are not part of the
+            // word; symbols no one types after a word (Eds^ for Увы,) are evidence for it.
+            let marksAreLetters = typedSymbols && word.suffix(convertedSuffix.count).contains(where: \.isLetter)
+            let length = marksAreLetters ? min(word.count, judged.count) : word.count
+            let maxRank = manual || apostropheWord ? 50_000 : (length <= 2 ? 2_000 : (length == 3 ? 4_000 : 50_000))
             guard candidateRank <= maxRank else { continue }
             let score = log10(50_001.0 / Double(candidateRank))
             candidates.append(Suggestion(original: word, replacement: converted, target: target, score: score))
@@ -354,7 +407,7 @@ public final class Detector {
         // Unknown compounds are a fallback only: preserve all exact dictionary
         // decisions, recognized source words and RU/UK language disambiguation.
         // Only Cyrillic → Latin qualifies; never invent Cyrillic words by splitting.
-        if candidates.isEmpty, sourceRank == nil, !capitals,
+        if candidates.isEmpty, sourceRank == nil, !capitals, !unusualCapitals,
            source.languages.contains(where: { $0 == .russian || $0 == .ukrainian }) {
             for target in layouts where target.id != source.id &&
                 !target.languages.contains(where: { $0 == .russian || $0 == .ukrainian }) {
@@ -393,7 +446,13 @@ public final class Detector {
             if !live, !core.isEmpty, core != word,
                let inner = suggest(core, source: source, layouts: layouts, ignored: ignored, manual: manual,
                                    preferredTargetID: preferredTargetID, context: context) {
-                return Suggestion(original: word, replacement: inner.replacement + word.dropFirst(core.count),
+                // The Cyrillic layouts type the period and the comma with other keys than the
+                // Latin ones. After a short word such a mark was typed by someone who knew the
+                // layout: гр. and оф. are abbreviations, not uh. and ja.
+                let mark = String(word.dropFirst(core.count))
+                if !manual, Self.isCyrillic(source), !Self.isCyrillic(inner.target), core.filter(\.isLetter).count < 4,
+                   source.convert(mark, to: inner.target) != mark { return nil }
+                return Suggestion(original: word, replacement: inner.replacement + mark,
                                   target: inner.target, score: inner.score)
             }
             return nil
@@ -442,7 +501,7 @@ public final class Detector {
             // Also before punctuation the target layout has on these keys (ueuk^ → гугл,).
             let core = WordText.coreAndSuffix(lower).core
             guard ignored.contains(lower) || (!core.isEmpty && ignored.contains(core)) else { continue }
-            matches.append(Suggestion(original: word, replacement: converted, target: target, score: 6))
+            matches.append(Suggestion(original: word, replacement: converted, target: target, score: Self.exceptionScore))
         }
         guard !matches.isEmpty else { return nil }
         let base = WordText.coreAndSuffix(word).core
@@ -461,6 +520,13 @@ public final class Detector {
 
     /// The score of a dictionary word ranked within the 1,000 most common.
     static let everydayWordScore = log10(50_001.0 / 1_000.0)
+    /// The score of a dictionary word ranked within the 2,000 most common.
+    static let commonWordScore = log10(50_001.0 / 2_000.0)
+    /// Dictionary words score below 4.7. A listed term with a digit, an address or a file
+    /// name and the user's own exception are certain in other ways.
+    static let termScore = 4.0
+    static let patternScore = 5.0
+    static let exceptionScore = 6.0
 
     static func isCyrillic(_ layout: KeyboardLayout) -> Bool {
         layout.languages.contains { $0 == .russian || $0 == .ukrainian }
@@ -480,7 +546,7 @@ public final class Detector {
     /// While a word is still being typed only an unmistakable address converts. A
     /// bare name.tld with a two-letter TLD may be the start of a word whose ю key
     /// made the dot (зароютс → pfhj.nc), so it waits for Space.
-    private static func isExplicitAddress(_ output: String) -> Bool {
+    static func isExplicitAddress(_ output: String) -> Bool {
         let lower = output.lowercased()
         if lower.contains("://") || lower.hasPrefix("www.") || lower.contains("/") { return true }
         let host = lower.prefix(while: { !":/?#".contains($0) })
@@ -493,7 +559,46 @@ public final class Detector {
         guard word.count <= 512 else { return nil }
         for target in layouts where target.id != source.id {
             if let output = WebAddress.converted(word, source: source, target: target) {
-                return Suggestion(original: word, replacement: output, target: target, score: 5)
+                return Suggestion(original: word, replacement: output, target: target, score: Self.patternScore)
+            }
+        }
+        return nil
+    }
+
+    /// A name with a known extension (ашдуюзва → file.pdf). With a two-letter extension the
+    /// name must be a word or carry a digit, "_" or "-": трюки has the keys of nh.rb.
+    private func suggestFileName(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout]) -> Suggestion? {
+        guard word.count <= 128 else { return nil }
+        for target in layouts where target.id != source.id {
+            guard let output = FileName.converted(word, source: source, target: target) else { continue }
+            let labels = output.split(separator: ".")
+            if let last = labels.last, last.count == 2, let first = labels.first,
+               !first.contains(where: { $0.isNumber || $0 == "_" || $0 == "-" }),
+               rank(String(first), languages: target.languages) == nil { continue }
+            return Suggestion(original: word, replacement: output, target: target, score: Self.patternScore)
+        }
+        return nil
+    }
+
+    /// Terms written with digits switch only when the supplemental list has them (mp3, b2b,
+    /// sha256). Any other text with a digit is left alone: 4л, 1с and т34 mean what they say,
+    /// and the subtitle corpus is no guide here (3rd has the keys of 3кв, a1 of ф1).
+    private func suggestTermWithDigits(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout]) -> Suggestion? {
+        guard (3...32).contains(word.count), !word.contains(where: { "@/_=".contains($0) }) else { return nil }
+        let (core, suffix) = WordText.coreAndSuffix(word)
+        guard rank(core, languages: source.languages) == nil else { return nil }
+        func isTerm(_ text: String, _ target: KeyboardLayout) -> Bool {
+            let lower = text.lowercased()
+            return target.languages.contains { storage.terms[$0]?.contains(lower) == true }
+        }
+        for target in layouts where target.id != source.id {
+            // The whole key sequence first (ьз3б → mp3,), then punctuation typed as itself (ьз3, → mp3,).
+            if let converted = source.convert(word, to: target), converted != word,
+               isTerm(WordText.coreAndSuffix(converted).core, target) {
+                return Suggestion(original: word, replacement: converted, target: target, score: Self.termScore)
+            }
+            if !suffix.isEmpty, let converted = source.convert(core, to: target), converted != core, isTerm(converted, target) {
+                return Suggestion(original: word, replacement: converted + suffix, target: target, score: Self.termScore)
             }
         }
         return nil
@@ -579,11 +684,10 @@ public final class Detector {
         guard let result = exact
             ?? suggestPrefixWhileTyping(word, source: source, layouts: layouts, ignored: ignored,
                                         preferredTargetID: preferredTargetID, context: context) else { return nil }
-        // For prefixes, block native typos that the spelling engine could repair.
-        // Rare neighbors outside its 20k ceiling (bpex → apex/bex) must not defeat
-        // two common target completions. Exact-word ambiguity keeps its old rule.
-        if spellingAware, hasNativeSpellingAlternative(word, source: source, replacement: result.replacement,
-                                                       maxRank: exact == nil ? 20_000 : .max) { return nil }
+        if spellingAware {
+            var slips = NativeSlips(word: word, source: source)
+            if slips.outweigh(result, exact: exact != nil, detector: self) { return nil }
+        }
         if let preferredTargetID, result.target.id != preferredTargetID,
            let preferred = layouts.first(where: { $0.id == preferredTargetID }),
            preferred.languages.contains(where: { $0 == .russian || $0 == .ukrainian }),
@@ -601,9 +705,7 @@ public final class Detector {
         if let address = suggestAddress(word, source: source, layouts: layouts) {
             return Self.isExplicitAddress(address.replacement) && !isValidNativeText(word, source: source)
         }
-        var nativeAlternative: Bool?
-        var prefixNativeAlternative: Bool?
-        let suffix = WordText.coreAndSuffix(word).suffix
+        var slips = NativeSlips(word: word, source: source)
         return layouts.contains { target in
             guard target.id != source.id else { return false }
             let exact = suggest(word, source: source, layouts: layouts, ignored: ignored,
@@ -611,20 +713,7 @@ public final class Detector {
             guard let result = exact
                     ?? suggestPrefixWhileTyping(word, source: source, layouts: layouts, ignored: ignored,
                                                 preferredTargetID: target.id) else { return false }
-            if spellingAware, suffix.isEmpty || result.replacement.hasSuffix(suffix) {
-                if exact == nil {
-                    if prefixNativeAlternative == nil {
-                        prefixNativeAlternative = hasNativeSpellingAlternative(word, source: source,
-                            replacement: result.replacement, maxRank: 20_000)
-                    }
-                    if prefixNativeAlternative == true { return false }
-                } else {
-                    if nativeAlternative == nil {
-                        nativeAlternative = hasNativeSpellingAlternative(word, source: source, replacement: result.replacement)
-                    }
-                    if nativeAlternative == true { return false }
-                }
-            }
+            if spellingAware, slips.outweigh(result, exact: exact != nil, detector: self) { return false }
             if result.target.id != target.id,
                target.languages.contains(where: { $0 == .russian || $0 == .ukrainian }),
                result.target.languages.contains(where: { $0 == .russian || $0 == .ukrainian }),
@@ -635,23 +724,83 @@ public final class Detector {
         }
     }
 
+    /// The native words one slip away from a word that is still being typed, weighed against
+    /// what another layout makes of it. The neighbour search runs once for all targets.
+    private struct NativeSlips {
+        let word: String
+        let source: KeyboardLayout
+        private var weight: Double?
+        private var any: Bool?
+        private var common: Bool?
+
+        init(word: String, source: KeyboardLayout) { self.word = word; self.source = source }
+
+        /// `complete`: typing stopped, so the word is judged like a finished one.
+        mutating func outweigh(_ result: Suggestion, exact: Bool, complete: Bool = false, detector: Detector) -> Bool {
+            // A symbol at the end that the other layout turns into a letter is no suffix of a native word.
+            let suffix = WordText.coreAndSuffix(word).suffix
+            guard suffix.isEmpty || result.replacement.hasSuffix(suffix) else { return false }
+            // The start of a longer word: any common native word the spelling engine could
+            // repair it to wins. Rare neighbours outside its 20k ceiling (bpex → apex/bex)
+            // must not defeat two common target completions.
+            if !exact {
+                if common == nil {
+                    common = detector.hasNativeSpellingAlternative(word, source: source, replacement: result.replacement, maxRank: 20_000)
+                }
+                return common == true
+            }
+            // The user's own word is what they meant; capitals are typed on purpose.
+            let letters = word.filter(\.isLetter)
+            if result.score >= Detector.exceptionScore || (letters.count > 1 && letters == letters.uppercased()) { return false }
+            // The two Cyrillic layouts share most keys: any native neighbour leaves the word alone.
+            if Detector.isCyrillic(source) == Detector.isCyrillic(result.target) {
+                if any == nil { any = detector.hasNativeSpellingAlternative(word, source: source, replacement: result.replacement) }
+                return any == true
+            }
+            if weight == nil { weight = detector.nativeSlipWeight(word, source: source, replacement: result.replacement) }
+            guard let weight, weight > 0 else { return false }
+            if complete { return Detector.frequency(of: result) * Detector.layoutOverSlip < weight }
+            // The word may still grow: only an everyday word of the other alphabet, clearly
+            // likelier than the slip, switches before its end. A rare one is as often the
+            // start of a misspelt native word (abitr… for arbitrary has the keys of фишек).
+            return result.score < Detector.commonWordScore
+                || Detector.frequency(of: result) * Detector.layoutOverSlipWhileTyping < weight
+        }
+    }
+
     /// Typing stopped on a word too short to switch while it is typed. A search field
     /// (Countries on Unity: гыф → usa) gets no Space to check it, so it is checked as a
     /// complete word, unless it may still grow into a native word (рус → руслан).
     public func suggestAfterPause(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                   ignored: Set<String> = [], preferredTargetID: String? = nil,
-                                  context: String = "") -> Suggestion? {
+                                  context: String = "", spellingAware: Bool = false) -> Suggestion? {
         guard (2...3).contains(word.count), !isNativePrefix(word, languages: source.languages),
               !isExceptionPrefix(word, ignored: ignored) else { return nil }
-        return suggest(word, source: source, layouts: liveTargets(layouts, source: source), ignored: ignored,
-                       preferredTargetID: preferredTargetID, context: context, live: true)
+        guard let result = suggest(word, source: source, layouts: liveTargets(layouts, source: source), ignored: ignored,
+                                   preferredTargetID: preferredTargetID, context: context, live: true) else { return nil }
+        if spellingAware {
+            var slips = NativeSlips(word: word, source: source)
+            if slips.outweigh(result, exact: true, complete: true, detector: self) { return nil }
+        }
+        return result
     }
 
     public func maySuggestAfterPause(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
-                                     ignored: Set<String> = []) -> Bool {
+                                     ignored: Set<String> = [], spellingAware: Bool = false) -> Bool {
         layouts.contains { target in
-            target.id != source.id && suggestAfterPause(word, source: source, layouts: layouts,
-                                                        ignored: ignored, preferredTargetID: target.id) != nil
+            target.id != source.id && suggestAfterPause(word, source: source, layouts: layouts, ignored: ignored,
+                                                        preferredTargetID: target.id, spellingAware: spellingAware) != nil
+        }
+    }
+
+    static func isOneLetterWord(_ value: String, in languages: [Language]) -> Bool {
+        languages.contains { language in
+            switch language {
+            case .english: return value == "a" || value == "A" || value == "I"
+            case .german: return false
+            case .russian: return "яиауксвзо".contains(value.lowercased())
+            case .ukrainian: return "яіауйвзсоє".contains(value.lowercased())
+            }
         }
     }
 
@@ -659,20 +808,10 @@ public final class Detector {
     /// count here; valid source words remain unchanged, including English a and I.
     private func suggestSingleLetter(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                      preferredTargetID: String?, context: String) -> Suggestion? {
-        func isWord(_ value: String, in languages: [Language]) -> Bool {
-            languages.contains { language in
-                switch language {
-                case .english: return value == "a" || value == "A" || value == "I"
-                case .german: return false
-                case .russian: return "яиауксвзо".contains(value.lowercased())
-                case .ukrainian: return "яіауйвзсоє".contains(value.lowercased())
-                }
-            }
-        }
-        guard word.first?.isLetter == true, !isWord(word, in: source.languages) else { return nil }
+        guard word.first?.isLetter == true, !Self.isOneLetterWord(word, in: source.languages) else { return nil }
         let candidates = layouts.compactMap { target -> Suggestion? in
             guard target.id != source.id, let output = source.convert(word, to: target),
-                  output != word, isWord(output, in: target.languages) else { return nil }
+                  output != word, Self.isOneLetterWord(output, in: target.languages) else { return nil }
             return Suggestion(original: word, replacement: output, target: target, score: 1)
         }
         // An initial inside English text (D, P) stays when the context is the source language.

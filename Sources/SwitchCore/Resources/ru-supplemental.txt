@@ -1,3 +1,4 @@
+# Words the frequency list lacks; the format is described in en-supplemental.txt.
 браузер
 браузера
 браузеру
@@ -69,3 +70,51 @@
 печатаю
 ёжик
 тыс 2000
+# Abbreviations as they are written in Russian. Ranked within 5000 they are never read
+# as a Latin word typed in the wrong layout (шт has the keys of "in", гр of "uh",
+# руб of "he,"), and above 2000 (two letters) or 4000 (three) no Latin text turns into them.
+шт 3000
+гр 4500
+руб 4500
+ул 4500
+стр 4500
+кв 4500
+кг 3500
+см 3500
+км 3500
+мл 4500
+сек 4500
+млн 4500
+млрд 4500
+вк 3000
+тг 4500
+лс 4500
+пн 4500
+вт 4500
+ср 4500
+чт 4500
+пт 4500
+сб 4500
+вс 4500
+тд 4500
+тп 4500
+др 4500
+РФ 3000
+УК 4500
+# Everyday chat words the spelling dictionary left out of the list.
+ок 1500
+ща 3000
+чё 2500
+че 2500
+ку 4500
+оф 4500
+гы 4500
+оч 3500
+мб 4000
+хз 4000
+кст 4500
+спс 4000
+пж 4500
+плз 4500
+лол 4000
+кек 4500

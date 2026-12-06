@@ -91,7 +91,10 @@ final class SpellingTests: XCTestCase {
             XCTAssertEqual(result?.replacement, expected)
             XCTAssertEqual(result?.target.id, target.id)
         }
-        XCTAssertNil(detector.suggestCompleted("фищму", source: ru, layouts: [abc, ru, uk], correctSpelling: true))
+        // The app remembers Cyrillic layouts only, so a Latin word cannot wait for a preference:
+        // a common one (above) is likelier than a slip in a rarer native word (фирму).
+        XCTAssertEqual(detector.suggestCompleted("фищму", source: ru, layouts: [abc, ru, uk], preferredTargetID: ru.id,
+                                                 correctSpelling: true)?.replacement, "above")
     }
 
     func testPreferredLanguagePrefixPreventsEarlyWrongCyrillicHandoff() throws {

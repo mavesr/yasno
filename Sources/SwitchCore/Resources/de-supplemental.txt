@@ -1,3 +1,4 @@
+# Words the frequency list lacks; the format is described in en-supplemental.txt.
 ukrainisch
 textes
 browser
@@ -8,5 +9,8 @@ benutzern
 schaltfläche
 cursor
 entwickler
+# Tokens that are mostly another layout's word typed by accident (тут, еще).
 -nen
 -tot
+# English in German subtitles, without its apostrophe.
+-theres

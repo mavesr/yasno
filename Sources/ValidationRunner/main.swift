@@ -13,7 +13,7 @@ do {
     if arguments.contains("--help") {
         print("""
         YasnoValidate --profile quick|full --seed 20261018 --output PATH [--lexicon-root PATH] [--case ID] [--strict-coverage]
-        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID]
+        YasnoValidate --suite scenarios --profile quick|full|huge --seed 20261018 --output PATH [--testdata PATH] [--case ID] [--misses]
         YasnoValidate --suite type [--start ABC] [--cyrillic Russian] [--latin ABC] [--layouts ABC,Russian,Ukrainian]
                       [--preferred Russian] [--ignored word,word] [--no-spelling] [--no-live]   (lines of intended text on stdin)
         """)
@@ -62,7 +62,9 @@ do {
     let reportEncoder = JSONEncoder(); reportEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     if suite == "scenarios" {
         let testData = URL(fileURLWithPath: value("--testdata", fallback: ".build/testdata/prepared")!, isDirectory: true)
-        let report = try ScenarioSuite(testData: testData).run(profile: profile, seed: seed, onlyCase: value("--case"), emit: write)
+        let scenarios = try ScenarioSuite(testData: testData)
+        scenarios.writesWordMisses = arguments.contains("--misses")
+        let report = try scenarios.run(profile: profile, seed: seed, onlyCase: value("--case"), emit: write)
         try reportEncoder.encode(report).write(to: output.appendingPathComponent("report.json"), options: .atomic)
         markdown = ScenarioSummary.markdown(report)
         failed = false

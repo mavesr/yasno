@@ -1,3 +1,4 @@
+# Words the frequency list lacks; the format is described in en-supplemental.txt.
 український
 українська
 словники
@@ -214,3 +215,28 @@
 комп'ютерам
 комп'ютерами
 комп'ютерах
+# Abbreviations as they are written in Ukrainian (see ru-supplemental.txt).
+шт 3000
+грн 3000
+тис 2000
+млн 4500
+млрд 4500
+кг 3500
+см 3500
+км 3500
+мл 4500
+хв 3500
+сек 4500
+вул 4500
+обл 4500
+стор 4500
+пн 4500
+вт 4500
+ср 4500
+чт 4500
+пт 4500
+сб 4500
+нд 4500
+тд 4500
+тп 4500
+РФ 4500

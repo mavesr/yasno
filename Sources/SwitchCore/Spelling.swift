@@ -8,33 +8,87 @@ extension Detector {
                                  context: String = "", correctSpelling: Bool = false) -> Suggestion? {
         if let layout = suggest(word, source: source, layouts: layouts, ignored: ignored,
                                 preferredTargetID: preferredTargetID, context: context) {
-            if correctSpelling, hasNativeSpellingAlternative(word, source: source, replacement: layout.replacement) {
-                // Text alone cannot distinguish a native typo from a valid foreign
-                // word. Context wins; an explicit target preference can resolve a tie.
-                let contextual = contextPreference(context, targets: [source, layout.target])
-                if contextual == layout.target.id || (contextual == nil && preferredTargetID == layout.target.id) { return layout }
-                if contextual == source.id {
-                    return suggestSpelling(word, source: source, layouts: [source], ignored: ignored,
-                                           preferredTargetID: source.id, context: context)
-                }
-                return nil
+            // The user's own word is what they meant.
+            guard correctSpelling, layout.score < Self.exceptionScore else { return layout }
+            // Capitals are typed on purpose and never respelled: ТАЕ is NFT, not a slip in ТАК.
+            let letters = word.filter(\.isLetter)
+            if letters.count > 1, letters == letters.uppercased() { return layout }
+            let slip = nativeSlipWeight(word, source: source, replacement: layout.replacement)
+            guard slip > 0 else { return layout }
+            // The text is a word of another layout and one slip away from a native word.
+            // The sentence so far decides, then the layout the user chose last.
+            let contextual = contextPreference(context, targets: [source, layout.target])
+            if contextual == layout.target.id || (contextual == nil && preferredTargetID == layout.target.id) { return layout }
+            let native = { self.suggestSpelling(word, source: source, layouts: [source], ignored: ignored,
+                                                preferredTargetID: source.id, context: context) }
+            // An address or a file name is a pattern, not a word with a frequency: a bare
+            // name.tld next to a native word (олюди: люди, not jk.ls) is the slip.
+            if layout.score >= Self.patternScore {
+                return Self.isExplicitAddress(layout.replacement) || FileName.recognizes(layout.replacement) ? layout : native()
             }
-            return layout
+            // Between the alphabets the likelier reading wins. Cyrillic text that spells a
+            // common Latin word (рфму: have) is that word, whatever rare word is one letter
+            // away (раму); a rare Latin word next to a common native one is a slip (ссем: всем,
+            // not cctv). The remembered layout is always a Cyrillic one, so it cannot speak
+            // for a Latin word.
+            if Self.isCyrillic(source) != Self.isCyrillic(layout.target) {
+                let weight = Self.frequency(of: layout) * (contextual == source.id ? Self.layoutOverSlipInSentence : Self.layoutOverSlip)
+                if weight >= slip { return layout }
+                // Outside a sentence of the typed language a close call is left as typed:
+                // respelling a word that was meant for the other layout is worse than leaving a slip.
+                return contextual == source.id || slip >= weight * Self.slipOverLayoutToRespell ? native() : nil
+            }
+            return contextual == source.id ? native() : nil
         }
         guard correctSpelling else { return nil }
         return suggestSpelling(word, source: source, layouts: layouts, ignored: ignored,
                                preferredTargetID: preferredTargetID, context: context)
     }
 
+    /// How much likelier a word typed in the wrong layout is than one particular slip in a
+    /// word of the same frequency: a slip is one of some fifty a word can suffer. Inside a
+    /// sentence of the typed language the wrong layout is less likely.
+    static let layoutOverSlip = 20.0
+    static let layoutOverSlipInSentence = 4.0
+    /// While the word is typed it may still grow, so only a clear case switches early.
+    static let layoutOverSlipWhileTyping = 5.0
+    /// How much likelier than the other layout's word the slip must be to be corrected.
+    static let slipOverLayoutToRespell = 5.0
+
+    /// The relative frequency of the word a layout suggestion stands for (Zipf: 1/rank).
+    static func frequency(of suggestion: Suggestion) -> Double { pow(10, suggestion.score) / 50_001 }
+
     func hasNativeSpellingAlternative(_ word: String, source: KeyboardLayout, replacement: String,
                                       maxRank: Int = .max) -> Bool {
+        guard let core = slipCore(word, source: source, replacement: replacement, shortest: 4) else { return false }
+        return hasSpellingNeighbor(core, languages: source.languages, maxRank: maxRank)
+    }
+
+    /// The likeliest native word one slip away from `word`, as its frequency times the
+    /// likelihood of that slip; 0 when there is none. Two or three letters are next to
+    /// too many words (вты to ты, вы, втык) to count a key from across the keyboard:
+    /// there only a neighbouring key, a doubled, dropped or swapped letter is a slip.
+    func nativeSlipWeight(_ word: String, source: KeyboardLayout, replacement: String) -> Double {
+        guard let core = slipCore(word, source: source, replacement: replacement, shortest: 2) else { return 0 }
+        let floor = core.count < 4 ? 0.4 : 0
+        var best = 0.0
+        visitSpellingNeighbors(core, languages: source.languages) { text, rank in
+            let slip = Self.slipLikelihood(typed: core, intended: text, layout: source)
+            if slip >= floor { best = max(best, slip / Double(rank)) }
+            return false
+        }
+        return best
+    }
+
+    /// The typed word, ready for a neighbour search, when it can be a slip in a native word.
+    private func slipCore(_ word: String, source: KeyboardLayout, replacement: String, shortest: Int) -> String? {
         let (core, suffix) = WordText.coreAndSuffix(word)
         // A symbol at the end may encode a letter, e.g. lzre. → дякую.
         // It is a literal suffix only when the layout result preserves it too.
-        guard suffix.isEmpty || replacement.hasSuffix(suffix) else { return false }
-        guard (4...32).contains(core.count), WordText.isOrthographicWord(core),
-              rank(core, languages: source.languages) == nil else { return false }
-        return hasSpellingNeighbor(WordText.canonical(core.lowercased()), languages: source.languages, maxRank: maxRank)
+        guard suffix.isEmpty || replacement.hasSuffix(suffix) else { return nil }
+        guard (shortest...32).contains(core.count), WordText.isOrthographicWord(core),
+              rank(core, languages: source.languages) == nil else { return nil }
+        return WordText.canonical(core.lowercased())
     }
 
     public func maySuggestCompleted(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
@@ -64,7 +118,7 @@ extension Detector {
         guard (3...32).contains(core.count), !letters.isEmpty,
               core.allSatisfy({ $0.isLetter || ",.;:'[]\\`".contains($0) }),
               letters != letters.uppercased(), !letters.dropFirst().contains(where: \.isUppercase),
-              !WebAddress.recognizes(word) else { return nil }
+              !WebAddress.recognizes(word), !FileName.recognizes(rawCore) else { return nil }
         // Frequency corpora contain a few well-known misspellings. These authored
         // exceptions are distinct from valid-word confusions such as form/from.
         if let correction = Self.commonMisspellings[core.lowercased()],
@@ -74,6 +128,11 @@ extension Detector {
             return Suggestion(original: word, replacement: text + suffix, target: source, score: 1)
         }
         guard rank(core, languages: source.languages) == nil else { return nil }
+        // The apostrophe of a contraction is left out more often than any letter is mistyped.
+        if let whole = contraction(for: core, languages: source.languages), !ignored.contains(whole) {
+            let text = whole.hasPrefix("i'") || core.first?.isUppercase == true ? whole.prefix(1).uppercased() + whole.dropFirst() : whole
+            return Suggestion(original: word, replacement: text + suffix, target: source, score: 1)
+        }
         // Valid text is never respelled: a form the frequency list lacks (песках, українці)
         // or a word of another language typed with this alphabet (должна, будешь on the
         // Ukrainian layout).
@@ -87,8 +146,13 @@ extension Detector {
             let target: KeyboardLayout
             let rank: Int
             let typed: String
-            /// Frequency (Zipf: 1/rank) times how likely this slip is on the keyboard.
-            var weight: Double { Detector.slipLikelihood(typed: typed, intended: text, layout: target) / Double(rank) }
+            let native: Bool
+            /// Frequency (Zipf: 1/rank) times how likely this slip is on the keyboard. A slip
+            /// in a word typed in the wrong layout needs both mistakes at once.
+            var weight: Double {
+                Detector.slipLikelihood(typed: typed, intended: text, layout: target) / Double(rank)
+                    * (native ? 1 : Detector.wrongLayoutPrior)
+            }
         }
         var candidates: [Candidate] = []
         for target in layouts {
@@ -96,15 +160,17 @@ extension Detector {
             // spelling mistakes as the other Cyrillic language without direct evidence.
             let targetCyrillic = target.languages.contains { $0 == .russian || $0 == .ukrainian }
             if target.id != source.id && sourceCyrillic == targetCyrillic { continue }
+            // Ukrainian words and English contractions have an apostrophe inside.
             guard let rendered = target.id == source.id ? core : source.convert(core, to: target),
-                  (rendered.allSatisfy(\.isLetter) || (target.languages.contains(.ukrainian) && WordText.isOrthographicWord(rendered))),
+                  (rendered.allSatisfy(\.isLetter) || (target.languages.contains(where: { $0 == .ukrainian || $0 == .english })
+                                                        && WordText.isOrthographicWord(rendered))),
                   rank(rendered, languages: target.languages) == nil else { continue }
             let neighbors = spellingNeighbors(WordText.canonical(rendered.lowercased()), languages: target.languages)
             // A valid word in another alphabet is a layout question, not a typo.
             if neighbors.isEmpty || (target.id != source.id && SystemLexicon.shared.knows(rendered, languages: target.languages)) { continue }
             for (text, frequency) in neighbors {
                 candidates.append(Candidate(text: text, target: target, rank: frequency,
-                                            typed: WordText.canonical(rendered.lowercased())))
+                                            typed: WordText.canonical(rendered.lowercased()), native: sourceCyrillic == targetCyrillic))
             }
         }
         // Merge identical RU/UK output for probability comparison, retaining the chosen
@@ -176,6 +242,24 @@ extension Detector {
         guard !ignored.contains(output.lowercased()), !ignored.contains(WordText.canonical(output.lowercased())) else { return nil }
         return Suggestion(original: word, replacement: output + suffix, target: chosen.target,
                           score: log10(50_001 / Double(chosen.rank)))
+    }
+
+    /// How much rarer a word typed in the wrong layout is than one typed in the right one.
+    static let wrongLayoutPrior = 0.05
+
+    /// The contraction that `word` is without its apostrophe (dont, youre, thats), when
+    /// exactly one place for the apostrophe gives a common one.
+    private func contraction(for word: String, languages: [Language]) -> String? {
+        guard languages.contains(.english), (3...10).contains(word.count), word.allSatisfy(\.isLetter) else { return nil }
+        let letters = Array(word.lowercased())
+        var found: String?
+        for index in 1..<letters.count {
+            let candidate = String(letters[..<index]) + "'" + String(letters[index...])
+            guard let rank = rankLowercased(candidate, languages: [.english]), rank <= 20_000 else { continue }
+            if found != nil { return nil }
+            found = candidate
+        }
+        return found
     }
 
     /// The last words of the sentence are clearly more German than English.
@@ -271,10 +355,10 @@ extension Detector {
     private static let alphabets: [Language: [Character]] = [
         .russian: Array("абвгдеёжзийклмнопрстуфхцчшщъыьэюя"),
         .ukrainian: Array("абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'"),
-        .english: Array("abcdefghijklmnopqrstuvwxyz"),
+        .english: Array("abcdefghijklmnopqrstuvwxyz'"),
         .german: Array("abcdefghijklmnopqrstuvwxyzäöüß")
     ]
-    private static let latinAlphabet = Array("abcdefghijklmnopqrstuvwxyzäöüß")
+    private static let latinAlphabet = Array("abcdefghijklmnopqrstuvwxyzäöüß'")
 
     /// The visitor can stop as soon as existence is proved, without allocating a
     /// dictionary of every neighbor. Both existence and enumeration use this path.
@@ -283,7 +367,9 @@ extension Detector {
         let letters = Array(word)
         let alphabet = languages.count == 1 ? Self.alphabets[languages[0]]! : Self.latinAlphabet
         func consider(_ text: String) -> Bool {
-            guard let frequency = rankLowercased(text, languages: languages) else { return false }
+            // An abbreviation is never what a slip was meant to be: pdt is not pdf.
+            guard let frequency = rankLowercased(text, languages: languages),
+                  !isAcronym(text, languages: languages) else { return false }
             return visit(text, frequency)
         }
         var buffer = letters

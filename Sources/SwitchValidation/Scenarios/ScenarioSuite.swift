@@ -64,6 +64,8 @@ public final class ScenarioSuite {
 
     let detector = Detector()
     let data: ScenarioData
+    /// Word-level misses are only counted by default; a run that looks for a regression lists them.
+    public var writesWordMisses = false
     private(set) var setups: [Setup] = []
     private var keyboards: [String: PhysicalKeyboard] = [:]
 
@@ -378,7 +380,7 @@ public final class ScenarioSuite {
                     partial.sessions += 1
                     let plain = plainRender(steps, in: start).trimmingCharacters(in: .whitespaces)
                     partial.add(id: id, category: category, input: plain, expected: expected, actual: actual,
-                                missed: [typed], source: start.id, target: outcome.finalLayout, writeMisses: false)
+                                missed: [typed], source: start.id, target: outcome.finalLayout, writeMisses: writesWordMisses)
                 }
                 // A corrected word typed again in the layout it ended in must stay as it is:
                 // no second change and no switching back and forth.
@@ -459,7 +461,7 @@ public final class ScenarioSuite {
                 let plain = plainRender(steps, in: start).trimmingCharacters(in: .whitespaces)
                 partial.add(id: id, category: "real-typo/\(pair.source)/\(verdict.rawValue)/\(mode)/\(language)",
                             input: plain, expected: expected, actual: actual, missed: [pair.typed],
-                            source: start.id, target: outcome.finalLayout, writeMisses: false)
+                            source: start.id, target: outcome.finalLayout, writeMisses: writesWordMisses)
             }
         }
     }

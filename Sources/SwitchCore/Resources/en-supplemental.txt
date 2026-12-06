@@ -1,3 +1,12 @@
+# Words the subtitle frequency list lacks. One word per line, optionally with a rank
+# (1 is the most common word; without one the word ranks 10000). A two-letter word must
+# rank within 2000 and a three-letter word within 4000 to be switched to from another
+# layout, so only abbreviations whose keys spell nothing in Russian or Ukrainian rank
+# that high: scripts/check-abbreviations.py lists the collisions.
+# A word written with capitals is also spelled that way: typed with these capitals in
+# another layout it is switched (ЗВА to PDF, шЗрщту to iPhone). In capitals with a rank
+# it is an abbreviation, never offered as a spelling correction.
+# "-word" removes a word of the base list.
 dictionaries
 textual
 browsers
@@ -12,10 +21,413 @@ pastes
 permissions
 programmable
 internationalization
+# Pieces the subtitle corpus split contractions into are not words.
+-'s
+-'t
+-'m
+-'d
+-'re
+-'ve
+-'ll
+-'am
+-'ii
+-'s-
+-lt
+# Contractions the corpus has without their apostrophe are slips, corrected as such.
+-dont
+-didnt
+-doesnt
+-isnt
+-wasnt
+-arent
+-havent
+-couldnt
+-wouldnt
+-shouldnt
+-thats
+-whats
+-theres
+-heres
+-wheres
+-hows
+-whos
+-hes
+-shes
+-youre
+-theyre
+-youll
+-youve
+-weve
+-youd
+-aint
+-maam
+-ive
+# Contractions, whole.
+it's 25
+i'm 30
+don't 35
+that's 50
+you're 70
+i'll 90
+can't 100
+i've 110
+didn't 120
+he's 130
+what's 140
+there's 150
+we're 160
+let's 170
+she's 220
+they're 230
+i'd 240
+won't 300
+isn't 320
+doesn't 330
+we'll 400
+you'll 420
+wasn't 430
+couldn't 500
+wouldn't 520
+haven't 600
+who's 620
+you've 640
+here's 700
+we've 800
+aren't 900
+ain't 950
+they'll 1100
+you'd 1150
+it'll 1300
+he'll 1400
+they've 1500
+shouldn't 1600
+weren't 1700
+she'll 1800
+where's 1900
+hasn't 2000
+hadn't 2100
+how's 2200
+he'd 2500
+ma'am 2500
+we'd 2600
+they'd 2800
+she'd 3000
+that'll 3000
+o'clock 3500
+c'mon 4000
+y'all 5000
+would've 5000
+could've 5500
+should've 6000
+who'd 6000
+must've 9000
+might've 12000
+# Two-letter abbreviations.
+AI 1500
+ID 1800
+IP 1800
+OS 1900
+QA 1900
+ML 1950
+PM 1900
+UX 1900
+IT
+OK 60
+AM
+US
+ui 1900
+js 1900
+ts 1950
+pc 1900
+# Three-letter abbreviations: files and formats.
+PDF 800
+PNG 3200
+JPG 3200
+GIF 3200
+SVG 3500
+BMP 3900
+ZIP 3500
+RAR 3800
+ISO 3900
+APK 3800
+DMG 3900
+TXT 3500
+RTF 3900
+XLS 3800
+PPT 3800
+XML 3500
+MKV 3900
+MOV 3900
+AVI 3900
+WAV 3900
+DLL 3900
+# The web and programming.
+URL 3000
+API 3000
+SQL 3200
+CSS 3200
+PHP 3500
+SDK 3600
+CLI 3800
+GUI 3800
+CDN 3800
+DNS 3500
+VPN 3200
+SSH 3500
+SSL 1600
+FTP 3600
+TCP 3800
+UDP 3900
+LAN 3900
+www 3900
+git 3500
+npm 3700
+cmd 3900
+vim 3900
+dev 3600
+web 3600
+etc 3500
+# Hardware and phones.
+USB 3000
+CPU 3300
+GPU 3300
+RAM 3500
+SSD 3400
+HDD 3600
+SMS 3500
+GPS 3600
+LTE 3900
+NFC 3900
+LCD 3900
+DPI 3900
+USA 3000
+# Machine learning.
+LLM 3600
+GPT 3300
+NLP 3900
+OCR 3900
+AGI 3900
+# Marketing, business and money.
+SEO 3300
+SMM 3600
+CRM 3500
+CMS 3800
+ERP 3900
+KPI 3500
+ROI 3600
+CPA 3600
+CPC 3800
+CPM 3700
+CPL 3900
+LTV 3800
+UTM 3800
+MVP 3800
+SLA 3900
+OKR 3900
+CEO 3500
+CTO 3800
+CFO 3900
+NFT 3600
+BTC 3700
+ETH 3900
+USD 3300
+EUR 3400
+UAH 3600
+KYC 3900
+IPO 3900
+FAQ 3500
+VIP 3600
+# Chat.
+lol 3600
+omg 3700
+wtf 3700
+btw 3700
+fyi 3900
+imo 3900
+imho
+afk
+brb
+tbd
+irl
+asap
+# Abbreviations whose keys spell a Russian or Ukrainian word (сім, сек, еды, учу, оце,
+# кпі) stay rare: typed in the Latin layout they are left alone, and the Cyrillic word
+# is still what its keys mean.
+csv 9000
+ctr 9000
+tls 9000
+jwt 9000
+exe 9000
+rgb 9000
+rss 9000
+psd 9000
+otp 9000
+ide 9000
+fps 9000
+# Longer terms need no rank; the rarer ones rank 20000, so that a slip in an everyday
+# word is not read as one of them (вуаш is ваш, not defi).
+html
+HTML
+json
+JSON
+http
+HTTP
+https
+HTTPS
+wifi
+WiFi
+jpeg
+JPEG
+yaml 20000
+YAML 20000
+docx
+xlsx
+pptx
+webp 20000
+heic 20000
+flac 20000
+webm 20000
+hdmi 20000
+HDMI 20000
+bios 20000
+BIOS 20000
+oled 20000
+OLED 20000
+nosql 20000
+devops 20000
+DevOps 20000
+sudo 20000
+bash 20000
+zsh 20000
+linux
+ubuntu
+debian 20000
+docker
+nginx 20000
+redis 20000
+mysql 20000
+postgres 20000
+sqlite 20000
+gitlab 20000
+GitLab 20000
 github
+GitHub
+regex 20000
+async 20000
+await 20000
+const 20000
+enum 20000
+bool 20000
+config
+localhost
+backend
+frontend
+fullstack 20000
+saas 20000
+SaaS 20000
+ddos 20000
+DDoS 20000
+csrf 20000
+cors 20000
+oauth 20000
+OAuth 20000
+smtp 20000
+imap 20000
+dhcp 20000
+serp 20000
+roas 20000
+usdt 20000
+USDT 20000
+defi 20000
+iban 20000
+IBAN 20000
+readme 20000
+README 20000
 ios 3000
-app 3000
-api 3500
-usb 3500
+iOS
 macos
+macOS
+iphone
+iPhone
+ipad
+iPad
+imac 20000
+iMac 20000
+icloud
+iCloud
+macbook
+MacBook
+airpods 20000
+AirPods 20000
+youtube
+YouTube
+whatsapp
+WhatsApp
+tiktok
+TikTok
+linkedin 20000
+LinkedIn 20000
+paypal 20000
+PayPal 20000
 chatgpt
+ChatGPT
+openai
+OpenAI
+javascript
+JavaScript
+typescript
+TypeScript
+wordpress
+WordPress
+powerpoint
+PowerPoint
+esim 20000
+eSIM 20000
+app 3000
+apps
+apis 20000
+urls 20000
+pdfs 20000
+gifs 20000
+jpegs 20000
+pngs 20000
+cpus 20000
+gpus 20000
+ssds 20000
+sdks 20000
+vpns 20000
+nfts 20000
+llms 20000
+kpis 20000
+faqs 20000
+ids 20000
+ips 20000
+pcs 20000
+# Terms with digits switch only as listed here.
+mp3
+MP3
+mp4
+MP4
+b2b
+B2B
+b2c
+B2C
+p2p
+P2P
+web3
+ipv4
+IPv4
+ipv6
+IPv6
+utf8
+md5
+MD5
+sha256
+base64
+x64
+x86
+h264
+h265
+e2e
+k8s
+i18n

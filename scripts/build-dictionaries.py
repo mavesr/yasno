@@ -18,6 +18,11 @@ word that a tokenizer split nor a word of the neighbouring language. Shorter wor
 Hunspell lacks are listed by hand in scripts/dictionaries/allow-<language>.txt, and
 drop-<language>.txt names what is left out whatever the sources say.
 
+After the 50,000 come rare forms: words Hunspell accepts whose keys spell a listed word
+in another layout, as мислі has the keys of мысли and туче those of next. Every line past
+the 50,000th has the rank 50,000, and the app lets such a word be unless the other word is
+an everyday one. Linux and the Mac would ask their spelling service; Windows has none.
+
 Needs Python 3.9+, `pip install wordfreq==3.1.1` and the Hunspell library (libhunspell 1.7:
 `apt install libhunspell-1.7-0` or `brew install hunspell`; --hunspell-lib names the file
 when it is not found by itself). Sources are downloaded once into .build/dictionaries and
@@ -28,6 +33,7 @@ import ctypes
 import ctypes.util
 import hashlib
 import importlib.metadata
+import json
 import statistics
 import sys
 from collections import defaultdict
@@ -70,6 +76,15 @@ SUBTITLES_OVER_WORDFREQ = 10
 # The letters that are words by themselves; every other single letter is an initial.
 ONE_LETTER = {'en': 'ai', 'de': '', 'ru': 'яиауксвзо', 'uk': 'яіауйвзсоє'}
 APOSTROPHES = '’ʼ‘`'
+# The layouts whose keys are compared for rare forms, by the end of their identifier in
+# apple-layouts.json, with the languages each writes (KeyboardLayout.languages in the app).
+# Windows and Linux have the letters where the PC layouts of the Mac have them. The
+# phonetic layouts are left to the spelling service.
+LAYOUTS = {
+    'ABC': ['en', 'de'], 'US': ['en', 'de'], 'British': ['en', 'de'], 'USInternational-PC': ['en', 'de'],
+    'ABC-QWERTZ': ['en', 'de'], 'German': ['de', 'en'], 'German-DIN-2137': ['de', 'en'], 'SwissGerman': ['de', 'en'],
+    'Russian': ['ru'], 'RussianWin': ['ru'], 'Ukrainian': ['uk'], 'Ukrainian-PC': ['uk'],
+}
 
 
 def letters_of(language):
@@ -236,6 +251,12 @@ class Language:
     def knows(self, word):
         return self.spelling(word) is not None
 
+    def has_form(self, word):
+        """A word or a form of one as it is written, or a name of four letters and more:
+        not an abbreviation, which the dictionary has in capitals (Yb, kJ, CSV)."""
+        forms = [word] + ([word[:1].upper() + word[1:]] if len(word) >= 4 else [])
+        return any(speller.knows(form) for speller in self.spellers for form in forms)
+
     def finish(self):
         """After the sources are corrected: the merged frequency of every word."""
         # The subtitle tokenizer splits at the apostrophe and wordfreq at the hyphen, which
@@ -296,6 +317,55 @@ def remove_russian(ukrainian, russian, report):
             # Real use must exceed what the Russian text explains by half.
             cleaned[word] = 0.0 if frequency < 1.5 * foreign else (frequency - foreign) / (1 - part)
         setattr(ukrainian, name, cleaned)
+
+
+class Layout:
+    """The characters a layout types without Shift, by key position."""
+
+    def __init__(self, entry):
+        self.languages = LAYOUTS[entry['id'].rsplit('.', 1)[-1]]
+        self.characters = {int(position): text for position, text in entry['keys'].items() if int(position) < 0x100}
+        self.positions = {}
+        for position in sorted(self.characters):
+            self.positions.setdefault(self.characters[position], position)
+
+    def typed(self, word, other):
+        """What `other` shows when the keys that type `word` here are pressed there."""
+        try:
+            return ''.join(other.characters[self.positions[c]] for c in word)
+        except KeyError:
+            return None
+
+
+def rare_forms(languages, lists, report):
+    """For each language the words beyond its list that the dictionary accepts and that
+    have the keys of a listed word of another layout."""
+    table = json.loads((RESOURCES / 'apple-layouts.json').read_text(encoding='utf-8'))
+    layouts = [Layout(entry) for entry in table if entry['id'].rsplit('.', 1)[-1] in LAYOUTS]
+    listed = {code: {word.lower() for word in words} for code, words in lists.items()}
+    found = {code: {} for code in lists}
+    for other in layouts:
+        targets = sorted(set().union(*(listed[code] for code in other.languages)))
+        for layout in layouts:
+            if set(layout.languages) == set(other.languages):
+                continue
+            for target in targets:
+                word = other.typed(target, layout)
+                if not word or word == target or any(word in listed[code] for code in layout.languages):
+                    continue
+                for code in layout.languages:
+                    if word in found[code]:
+                        break
+                    if (len(word) > 1 and is_word(word, languages[code].letter) and '-' not in word
+                            and languages[code].has_form(word)):
+                        found[code][word] = target
+                        break
+    result = {}
+    for code, forms in found.items():
+        result[code] = sorted(forms, key=lambda word: (-languages[code].merged.get(word, 0), word))
+        report.append(f'{code} rare forms with the keys of a listed word ({len(forms)}): '
+                      + ' '.join(f'{word}>{forms[word]}' for word in result[code]))
+    return result
 
 
 def read_list(path):
@@ -373,9 +443,15 @@ def main():
     remove_russian(languages['uk'], languages['ru'], report)
     for language in languages.values():
         language.finish()
+    lists = {}
+    for code in LANGUAGES:
+        if code in arguments.languages:
+            lists[code] = build(languages[code], languages.get(NEIGHBOUR.get(code)), report)
+        else:
+            lists[code] = (arguments.output / f'{code}.txt').read_text(encoding='utf-8').split('\n')[:SIZE]
+    rare = rare_forms(languages, lists, report)
     for code in arguments.languages:
-        words = build(languages[code], languages.get(NEIGHBOUR.get(code)), report)
-        (arguments.output / f'{code}.txt').write_text('\n'.join(words) + '\n', encoding='utf-8')
+        (arguments.output / f'{code}.txt').write_text('\n'.join(lists[code] + rare[code]) + '\n', encoding='utf-8')
     (arguments.cache / 'report.txt').write_text('\n'.join(report) + '\n', encoding='utf-8')
     print('\n'.join(line[:300] for line in report))
 

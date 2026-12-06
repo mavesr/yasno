@@ -184,9 +184,9 @@ extension Detector {
                   rank(rendered, languages: target.languages) == nil else { continue }
             let neighbors = spellingNeighbors(WordText.canonical(rendered.lowercased()), languages: target.languages)
             // A valid word in another alphabet is a layout question, not a typo.
-            if neighbors.isEmpty || (target.id != source.id && SystemLexicon.shared.knows(rendered, languages: target.languages)) { continue }
+            if neighbors.isEmpty || (target.id != source.id && knowsForm(rendered, languages: target.languages)) { continue }
             let prior = sourceCyrillic == targetCyrillic ? 1
-                : wrongLayoutPrior(source: source, target: target, context: context, length: core.count)
+                : wrongLayoutPrior(source: source, target: target, context: context)
             if prior == 0 { continue }
             let typed = WordText.canonical(rendered.lowercased())
             for (text, frequency) in neighbors {
@@ -207,7 +207,7 @@ extension Detector {
         // (capitals are names: Балеевой, Анатолій). German is left out: the service
         // flags every lowercase noun there.
         if candidates.isEmpty, sourceCyrillic, core.count >= 6, core.first?.isUppercase != true,
-           !SystemLexicon.shared.knows(rawCore, languages: sameAlphabet) {
+           !knowsForm(rawCore, languages: sameAlphabet) {
             let typed = WordText.canonical(rawCore.lowercased())
             let guesses = Set(source.languages.flatMap { SystemLexicon.shared.oneEditGuesses(rawCore, language: $0) })
             // A doubled letter is left alone here: loanwords the service lacks keep theirs
@@ -221,7 +221,7 @@ extension Detector {
             }
         }
         guard let best = candidates.first,
-              !SystemLexicon.shared.knows(rawCore, languages: sameAlphabet) else { return nil }
+              !knowsForm(rawCore, languages: sameAlphabet) else { return nil }
         // Frequency is not proof of intent: even a rare alternative can be the
         // intended inflection. Another candidate means abstention unless the best one
         // is far likelier (much more frequent and an equally or more natural slip).
@@ -239,6 +239,11 @@ extension Detector {
                 guard contextPreference(context, targets: [best.target] + counterparts.map(\.target)) == best.target.id else { return nil }
             }
         }
+        // Three letters are as often an abbreviation no list has (ttf, rft): a slip is read
+        // into them in another layout only when the sentence so far is in its language.
+        // Without that its word still stands against a native slip: выф is вы as likely as das.
+        if best.target.id != source.id, core.count < 4,
+           contextPreference(context, targets: [source, best.target]) != best.target.id { return nil }
         // A rarer word (приобррел → приобрел) needs the spelling service to agree that it
         // is the only close word, in the layout it was typed in or in the other one
         // (rjveyhbcnbd → комуністів). Scenario runs showed that vetoing on the service's
@@ -274,14 +279,12 @@ extension Detector {
     /// right one. A sentence starts in the wrong layout far more often than it goes on in
     /// it. Inside a sentence of the typed language a slip is a native one, or a word the
     /// list lacks: рупр there is рупор, not "heh" with a neighbouring key.
-    /// Three letters are as often an abbreviation no list has (ttf, rft): a slip is read
-    /// into them only when the sentence so far is in the language of the other layout.
-    func wrongLayoutPrior(source: KeyboardLayout, target: KeyboardLayout, context: String, length: Int) -> Double {
-        guard Self.isInsideSentence(context) else { return length >= 4 ? 0.2 : 0 }
+    func wrongLayoutPrior(source: KeyboardLayout, target: KeyboardLayout, context: String) -> Double {
+        guard Self.isInsideSentence(context) else { return 0.2 }
         switch contextPreference(context, targets: [source, target]) {
         case source.id: return 0
         case target.id: return 1
-        default: return length >= 4 ? 0.05 : 0
+        default: return 0.05
         }
     }
 
@@ -417,9 +420,12 @@ extension Detector {
         let letters = Array(word)
         let alphabet = Self.alphabet(for: languages)
         func consider(_ text: String) -> Bool {
-            // An abbreviation is never what a slip was meant to be: pdt is not pdf.
+            // An abbreviation is never what a slip was meant to be: pdt is not pdf. Nor are
+            // two letters the list has as an abbreviation or an interjection (пр, шт, гы),
+            // unlike the everyday ones (вы, не, of).
             guard let frequency = rankLowercased(text, languages: languages),
-                  !isAcronym(text, languages: languages) else { return false }
+                  !isAcronym(text, languages: languages),
+                  text.count > 2 || frequency <= Self.everydayRank else { return false }
             return visit(text, frequency)
         }
         var buffer = letters

@@ -45,6 +45,46 @@ final class CyrillicLayoutTests: XCTestCase {
         }
     }
 
+    func testAWordOnlyTheSpellingServiceKnowsIsSwitchedToo() throws {
+        let ru = try layout("Russian"), uk = try layout("Ukrainian")
+        // Neither list has гимнастический or мелькнули; the spelling service knows both. A
+        // name the list lacks (Кузьмину) is switched the same way: scenario runs showed the
+        // forgotten layout is far more common.
+        try XCTSkipUnless(SystemLexicon.shared.knows("гимнастический", language: .russian) == true
+                          && SystemLexicon.shared.knows("мелькнули", language: .russian) == true)
+        for intended in ["гимнастический", "мелькнули"] {
+            let typed = try XCTUnwrap(ru.convert(intended, to: uk))
+            XCTAssertEqual(try completed(typed, on: uk)?.replacement, intended, typed)
+        }
+    }
+
+    func testARareFormGivesWayOnlyToAnEverydayWordOfTheOtherCyrillicLayout() throws {
+        let ru = try layout("Russian"), uk = try layout("Ukrainian")
+        try XCTSkipUnless(SystemLexicon.shared.knows("мислі", language: .ukrainian) == true
+                          && SystemLexicon.shared.knows("билі", language: .ukrainian) == true)
+        XCTAssertNil(detector.rank("мислі", languages: [.ukrainian]))
+        // мислі is a form of мисль with the keys of мысли, a word beyond the thousand most common.
+        XCTAssertNil(try completed("мислі", on: uk))
+        // билі is as rare a form, with the keys of были.
+        XCTAssertEqual(try completed("билі", on: uk)?.replacement, "были")
+        XCTAssertEqual(try completed("билі", on: uk)?.target.id, ru.id)
+    }
+
+    func testRareFormsAfterTheListAreKnownWithoutTheSpellingService() throws {
+        let ru = try layout("Russian"), uk = try layout("Ukrainian")
+        // Windows has no spelling service: the lists name the forms whose keys spell a word
+        // of another layout.
+        let lexicon = SystemLexicon.shared, enabled = lexicon.isEnabled
+        lexicon.isEnabled = false
+        defer { lexicon.isEnabled = enabled }
+        XCTAssertTrue(detector.knowsForm("мислі", languages: [.ukrainian]))
+        XCTAssertTrue(detector.knowsForm("воны", languages: [.russian]))
+        XCTAssertNil(detector.rank("мислі", languages: [.ukrainian]))
+        XCTAssertNil(try completed("мислі", on: uk))
+        XCTAssertEqual(try completed("билі", on: uk)?.target.id, ru.id)
+        XCTAssertEqual(try completed("воны", on: ru)?.target.id, uk.id)
+    }
+
     func testInsideASentenceOfTheTypedLanguageASlipStaysInIt() throws {
         let ru = try layout("Russian"), uk = try layout("Ukrainian")
         // нічего is нічого with a slip, люді is люди: the sentence is Ukrainian.

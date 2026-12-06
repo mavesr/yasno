@@ -73,7 +73,7 @@ impl Detector {
             if r.while_typing || !r.correct_spelling { return false; }
             return self.suggest_spelling(&r.text, r.source, &r.layouts, r.query()).is_some();
         }
-        if r.while_typing && r.paused { return self.may_suggest_after_pause(&r.text, r.source, &r.layouts, &r.ignored); }
+        if r.while_typing && r.paused { return self.may_suggest_after_pause(&r.text, r.source, &r.layouts, &r.ignored, r.correct_spelling); }
         if r.while_typing {
             self.may_suggest_while_typing(&r.text, r.source, &r.layouts, &r.ignored, r.correct_spelling)
         } else {
@@ -99,7 +99,7 @@ impl Detector {
             if r.while_typing || !r.correct_spelling { return None; }
             return self.suggest_spelling(&r.text, r.source, &r.layouts, q);
         }
-        if r.while_typing && r.paused { return self.suggest_after_pause(&r.text, r.source, &r.layouts, q); }
+        if r.while_typing && r.paused { return self.suggest_after_pause(&r.text, r.source, &r.layouts, q, r.correct_spelling); }
         if r.while_typing {
             self.suggest_while_typing(&r.text, r.source, &r.layouts, q, r.correct_spelling)
         } else {

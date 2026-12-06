@@ -24,6 +24,10 @@ public final class Detector {
         let authored: [Language: Set<String>]
         /// The rank of each word of `sortedWords`, in the same order.
         let sortedRanks: [Language: [Int32]]
+        /// Rare forms listed after the fifty thousand words, lowercased: valid words whose
+        /// keys spell a listed word of another layout (мислі, мысли). They are known as the
+        /// spelling service knows a word, and have no rank.
+        let forms: [Language: Set<String>]
     }
     private static let shared = loadStorage()
     // One reference per instance: hot loops then avoid the static once-check on every lookup.
@@ -43,20 +47,23 @@ public final class Detector {
         var terms: [Language: Set<String>] = [:]
         var authored: [Language: Set<String>] = [:]
         var sortedRanks: [Language: [Int32]] = [:]
+        var forms: [Language: Set<String>] = [:]
         for language in Language.allCases {
             var words: [String: Int] = [:]
             words.reserveCapacity(60_000)
             var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = [], added: Set<String> = []
+            var rare: Set<String> = []
             // The list scripts/build-dictionaries.py builds: one word on a line, the most
-            // common first. The line number is the rank, and what lies beyond the fifty
-            // thousandth line ranks with it. A word written with capitals beyond its first
+            // common first. The line number is the rank. After the fifty thousandth line come
+            // rare forms, which have none. A word written with capitals beyond its first
             // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
             if let url = Bundle.module.url(forResource: language.rawValue, withExtension: "txt", subdirectory: "Resources"),
                let text = try? String(contentsOf: url, encoding: .utf8) {
                 for (index, line) in text.split(separator: "\n").enumerated() {
                     let listed = String(line), word = listed.lowercased()
                     guard Self.hasNativeLetters(word, language: language), words[word] == nil else { continue }
-                    words[word] = min(index + 1, 50_000)
+                    guard index < Self.listSize else { rare.insert(word); continue }
+                    words[word] = index + 1
                     if word != listed, listed.dropFirst().contains(where: \.isUppercase) {
                         cased.insert(listed)
                         if listed == listed.uppercased() { capitals.insert(word) }
@@ -105,6 +112,7 @@ public final class Detector {
             acronyms[language] = capitals
             terms[language] = digits
             authored[language] = added
+            forms[language] = rare.filter { words[$0] == nil }
             ranks[language] = words
             let sorted = words.keys.sorted()
             sortedWords[language] = sorted
@@ -112,7 +120,18 @@ public final class Detector {
             counts[language] = words.count
         }
         return Storage(ranks: ranks, sortedWords: sortedWords, counts: counts, spellings: spellings, acronyms: acronyms,
-                       terms: terms, authored: authored, sortedRanks: sortedRanks)
+                       terms: terms, authored: authored, sortedRanks: sortedRanks, forms: forms)
+    }
+
+    /// The number of ranked words in a frequency list.
+    static let listSize = 50_000
+
+    /// A valid word the frequency list may lack: a rare form listed after it, or one the
+    /// spelling service knows (песках, українці).
+    func knowsForm(_ word: String, languages: [Language]) -> Bool {
+        let lower = WordText.canonical(word.lowercased())
+        return languages.contains { storage.forms[$0]?.contains(lower) == true }
+            || SystemLexicon.shared.knows(word, languages: languages)
     }
 
     /// Read-only word → frequency rank table, for validation tools that need to
@@ -387,6 +406,9 @@ public final class Detector {
         }
         let letters = word.filter(\.isLetter)
         guard !letters.isEmpty else { return nil }
+        // An initial inside a sentence in its alphabet (George W. Bush): W. is not Цю.
+        if !manual, word.count == 2, word.last == ".", word.first?.isUppercase == true,
+           Self.followsWord(writtenFor: source, context) { return nil }
         // Preserve valid words. For two-letter strings, a rare dictionary abbreviation
         // (e.g. English "ns") alone is not enough to defeat a common pronoun in context.
         let validLanguages = source.languages
@@ -424,7 +446,7 @@ public final class Detector {
             if let dictionaryRank { candidateRank = dictionaryRank }
             else if !live, sourceRank == nil, convertedSuffix.isEmpty || typedSymbols, convertedCore.count >= 5,
                     convertedCore.allSatisfy(\.isLetter) || (target.languages.contains(.ukrainian) && WordText.isOrthographicWord(convertedCore)),
-                    SystemLexicon.shared.knows(convertedCore, languages: target.languages) {
+                    knowsForm(convertedCore, languages: target.languages) {
                 // A valid form outside the frequency list (медучреждениях): weak evidence,
                 // below any dictionary word, so every ambiguity rule below still applies.
                 // Never for an unfinished word: Павлови is the start of Павловичу, not Павловы.
@@ -441,7 +463,7 @@ public final class Detector {
                 if !outputCapitals && !listed && outputLetters.dropFirst().contains(where: \.isUppercase) { continue }
                 // The same keys spell a word of the typed layout (дуб, шею) or a foreign word
                 // and a punctuation mark (le, and it.): the word as typed is meant.
-                if typedSymbols, sourceRank != nil || SystemLexicon.shared.knows(baseWord, languages: validLanguages) { continue }
+                if typedSymbols, sourceRank != nil || knowsForm(baseWord, languages: validLanguages) { continue }
                 // One letter and a mark (еж → t;) only for a letter that is a word: z^ is я,.
                 if judged.count == 1, !Self.isOneLetterWord(judged, in: target.languages) { continue }
             }
@@ -477,15 +499,16 @@ public final class Detector {
         }
         // The spelling service knows inflections the frequency list lacks (песках,
         // aufgetretene). Asked only once some conversion is on the table: it is slow.
-        // Such a form stays, unless the same keys give a common word of the other Cyrillic
+        // Such a form stays, unless the same keys give an everyday word of the other Cyrillic
         // layout: билі is a form of било, and far more often были typed on the Ukrainian layout.
         var rareForm = false
         if !manual, !candidates.isEmpty, sourceRank == nil, baseWord.count >= 4,
-           SystemLexicon.shared.knows(baseWord, languages: validLanguages) {
-            candidates.removeAll { !(Self.isCyrillic(source) && Self.isCyrillic($0.target) && $0.score >= Self.commonWordScore) }
+           knowsForm(baseWord, languages: validLanguages) {
+            candidates.removeAll { !(Self.isCyrillic(source) && Self.isCyrillic($0.target) && $0.score >= Self.everydayWordScore) }
             if candidates.isEmpty { return nil }
             rareForm = true
         }
+
         // Between RU and UK the same keys spell both languages: a name or form missing
         // from the list (Анатолій) stays when the sentence so far is in the source language.
         // Not a word that is one of the most common in the other language: on the Apple
@@ -565,7 +588,7 @@ public final class Detector {
         guard !matches.isEmpty else { return nil }
         let base = WordText.coreAndSuffix(word).core
         guard rank(word, languages: source.languages) == nil, rank(base, languages: source.languages) == nil,
-              !SystemLexicon.shared.knows(base, languages: source.languages) else { return nil }
+              !knowsForm(base, languages: source.languages) else { return nil }
         let preference = contextualPreference(context, candidates: matches) ?? preferredTargetID
         return matches.first(where: { $0.target.id == preference }) ?? matches[0]
     }
@@ -578,7 +601,8 @@ public final class Detector {
     }
 
     /// The score of a dictionary word ranked within the 1,000 most common.
-    static let everydayWordScore = log10(50_001.0 / 1_000.0)
+    static let everydayRank = 1_000
+    static let everydayWordScore = log10(50_001.0 / Double(everydayRank))
     /// The score of a dictionary word ranked within the 2,000 most common.
     static let commonWordScore = log10(50_001.0 / 2_000.0)
     /// Dictionary words score below 4.7. A listed term with a digit, an address or a file
@@ -599,7 +623,7 @@ public final class Detector {
         guard core.count >= 2, core.allSatisfy(\.isLetter) else { return false }
         // Either Cyrillic language: a Russian word may be typed on the Ukrainian layout.
         let languages: [Language] = [.russian, .ukrainian]
-        return rank(core, languages: languages) != nil || SystemLexicon.shared.knows(core, languages: languages)
+        return rank(core, languages: languages) != nil || knowsForm(core, languages: languages)
     }
 
     /// While a word is still being typed only an unmistakable address converts. A

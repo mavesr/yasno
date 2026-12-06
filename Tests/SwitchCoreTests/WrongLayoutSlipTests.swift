@@ -43,6 +43,30 @@ final class WrongLayoutSlipTests: XCTestCase {
         }
     }
 
+    func testThreeLettersWithTheKeysOfAWordOfAnotherLayoutAndASlipStay() throws {
+        let abc = try layout("ABC"), ru = try layout("Russian")
+        // выф has the keys of dsa (das) and вкк those of drr (der); vvs has the keys of ммы,
+        // ynt of нте and nvr of тмк. Each is also one slip from a word of the layout it was
+        // typed in (вы, век, vs, yet, nur): too close to call either way.
+        for typed in ["выф", "вкк"] { XCTAssertNil(try completed(typed, on: ru), typed) }
+        for typed in ["vvs", "ynt", "nvr"] { XCTAssertNil(try completed(typed, on: abc), typed) }
+        // A sentence in the language of the other layout settles it.
+        let result = try completed("ynt", on: abc, context: "я думаю что ")
+        XCTAssertEqual(result?.replacement, "нет")
+        XCTAssertEqual(result?.target.id, ru.id)
+        // With no word of another layout near, a slip in an everyday word is still corrected.
+        XCTAssertEqual(try completed("выв", on: ru)?.replacement, "вы")
+    }
+
+    func testThreeLettersAreNotASlipInARareTwoLetterToken() throws {
+        let ru = try layout("Russian")
+        // The list has пр, шт and ср as abbreviations: щпр, гшт and йср are not slips in them.
+        for typed in ["щпр", "гшт", "йср"] {
+            XCTAssertNil(detector.suggestCompleted(typed, source: ru, layouts: [ru], preferredTargetID: ru.id,
+                                                   correctSpelling: true), typed)
+        }
+    }
+
     func testInsideASentenceASlipIsANativeOne() throws {
         let abc = try layout("ABC"), uk = try layout("Ukrainian")
         // zdit is Zeit with a neighbouring key; чргу is чергу without a letter. Both are

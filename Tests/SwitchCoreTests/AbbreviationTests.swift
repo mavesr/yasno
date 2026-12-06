@@ -148,6 +148,22 @@ final class AbbreviationTests: XCTestCase {
         XCTAssertNil(completed("ye", context: "hear ", remembered: ru))
     }
 
+    func testAnInitialInsideASentenceInItsAlphabetStays() throws {
+        let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
+        func completed(_ typed: String, context: String = "", remembered: KeyboardLayout) -> Suggestion? {
+            detector.suggestCompleted(typed, source: abc, layouts: [abc, ru, uk], preferredTargetID: remembered.id,
+                                      context: context, correctSpelling: true)
+        }
+        // W. has the keys of Цю, one of the most common Ukrainian words.
+        for remembered in [ru, uk] {
+            XCTAssertNil(completed("W.", context: "I saw George ", remembered: remembered))
+            XCTAssertNil(completed("W.", context: "George ", remembered: remembered))
+        }
+        // At the start of a sentence, or in lowercase, it is that word.
+        XCTAssertEqual(completed("W.", remembered: uk)?.replacement, "Цю")
+        XCTAssertEqual(completed("w.", context: "я бачив ", remembered: uk)?.replacement, "цю")
+    }
+
     func testUkrainianAbbreviationsStay() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian"), pc = try layout("Ukrainian-PC")
         let words = ["грн", "кг", "см", "мм", "км", "мл", "тис", "млн", "млрд", "хв", "сек", "год", "вул", "обл",

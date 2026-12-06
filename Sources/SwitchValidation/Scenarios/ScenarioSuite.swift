@@ -305,6 +305,13 @@ public final class ScenarioSuite {
                              steps: plain, start: wrong, preferred: opposite, expected: expected,
                              typed: plainRender(plain, in: wrong).trimmingCharacters(in: .whitespaces))
                 }
+                // The user forgot to leave the other Cyrillic layout, the one chosen last.
+                if let opposite = setup.opposite {
+                    let forgotten = layout(opposite), name = Self.suffix(forgotten)
+                    simulate("s/\(language)/forgotten-\(name)/\(n)", "sentence/forgotten-\(name)/\(language)",
+                             steps: plain, start: forgotten, preferred: opposite, expected: expected,
+                             typed: plainRender(plain, in: forgotten).trimmingCharacters(in: .whitespaces))
+                }
             }
 
             // 4. One realistic slip in one word, right layout. 5. The same in the first long

@@ -34,6 +34,31 @@ final class DictionaryTests: XCTestCase {
         for word in german { XCTAssertNotNil(detector.rank(word, languages: [.german]), word) }
     }
 
+    func testInternetTermsAndTheirFormsAreListed() {
+        let russian = ["логин", "лайки", "репостнуть", "стримеров", "хештегами", "датасетом", "нейросетью", "промпт",
+                       "дедлайна", "скриншотов", "фрилансер", "подписчиков", "капчу", "гуглил", "фронтенда", "деплоить"]
+        for word in russian { XCTAssertNotNil(detector.rank(word, languages: [.russian]), word) }
+        let ukrainian = ["логін", "лайкнути", "стримера", "хештегів", "нейромережею", "акаунтів", "скріншоти",
+                         "підписників", "застосунок", "вебінарі", "датасет", "капчу"]
+        for word in ukrainian { XCTAssertNotNil(detector.rank(word, languages: [.ukrainian]), word) }
+        let english = ["chatbot", "chatbots", "deepfake", "livestreaming", "upvote", "unfollow", "captcha", "tooltip",
+                       "dropdown", "refactoring", "autocomplete"]
+        for word in english { XCTAssertNotNil(detector.rank(word, languages: [.english]), word) }
+    }
+
+    func testInternetTermsTypedInAnotherLayoutSwitch() throws {
+        let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
+        for (word, target, source) in [("лайки", ru, abc), ("датасетом", ru, abc), ("нейросетью", ru, abc),
+                                       ("нейромережею", uk, abc), ("скріншоти", uk, abc),
+                                       ("chatbots", abc, ru), ("deepfake", abc, uk), ("dropdown", abc, ru)] {
+            let typed = try XCTUnwrap(target.convert(word, to: source), word)
+            let result = detector.suggestCompleted(typed, source: source, layouts: [abc, ru, uk], preferredTargetID: target.id,
+                                                   correctSpelling: true)
+            XCTAssertEqual(result?.replacement, word, typed)
+            XCTAssertEqual(result?.target.id, target.id, typed)
+        }
+    }
+
     /// Two fifths of the Ukrainian subtitle corpus are Russian lines.
     func testTheUkrainianListHasNoRussianWords() {
         for word in ["его", "только", "очень", "что", "если", "когда", "сейчас", "конечно", "парень", "мне", "он",

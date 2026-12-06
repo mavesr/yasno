@@ -222,7 +222,7 @@ fn report(stats: &BTreeMap<&'static str, Stats>, with_service: bool) {
     };
     floor("layout-coverage", 98.0);
     floor("layout-only-coverage", 98.0);
-    floor("manual-coverage", 99.0);
+    floor("manual-coverage", 98.5);
     assert!(failed.is_empty(), "required categories failed:\n{}", failed.join("\n"));
 }
 

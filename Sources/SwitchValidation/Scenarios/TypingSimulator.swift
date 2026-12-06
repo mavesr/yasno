@@ -33,10 +33,13 @@ final class TypingSimulator {
     let correctSpelling: Bool
     /// True models a pause after every key, the most eager live-correction schedule.
     let liveTicks: Bool
+    /// The user's exceptions, as AppModel passes them.
+    let ignored: Set<String>
 
-    init(detector: Detector, layouts: [KeyboardLayout], correctSpelling: Bool = true, liveTicks: Bool = true) {
+    init(detector: Detector, layouts: [KeyboardLayout], correctSpelling: Bool = true, liveTicks: Bool = true,
+         ignored: Set<String> = []) {
         self.detector = detector; self.layouts = layouts
-        self.correctSpelling = correctSpelling; self.liveTicks = liveTicks
+        self.correctSpelling = correctSpelling; self.liveTicks = liveTicks; self.ignored = ignored
     }
 
     func type(_ steps: [Step], start: KeyboardLayout, preferred initialPreference: String?) -> Outcome {
@@ -47,7 +50,7 @@ final class TypingSimulator {
         var edits: [Edit] = []
 
         func decide(whileTyping: Bool) {
-            let request = CorrectionRequest(text: token, source: active, layouts: layouts,
+            let request = CorrectionRequest(text: token, source: active, layouts: layouts, ignored: ignored,
                                             preferredTargetID: preferred, correctSpelling: correctSpelling,
                                             whileTyping: whileTyping, liveConverted: liveConverted)
             guard detector.mayCorrect(request) else { return }

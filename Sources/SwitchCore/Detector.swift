@@ -284,6 +284,8 @@ public final class Detector {
                  ignored: Set<String> = [], manual: Bool = false,
                  preferredTargetID: String? = nil, context: String = "", live: Bool) -> Suggestion? {
         guard !ignored.contains(word.lowercased()) else { return nil }
+        if !manual, let exception = suggestException(word, source: source, layouts: layouts, ignored: ignored,
+                                                     preferredTargetID: preferredTargetID, context: context) { return exception }
         if rank(word, languages: source.languages) == nil,
            let address = suggestAddress(word, source: source, layouts: layouts),
            manual || !isValidNativeText(word, source: source) { return address }
@@ -427,6 +429,36 @@ public final class Detector {
         return best
     }
 
+    /// The user's exceptions are words they write. Text that another layout turns into one of
+    /// them with the same keys was meant as that word (ueuk → гугл, Зушефкщ → Peitaro), unless
+    /// it is itself a word of the layout it was typed in: "of" has the keys of ща.
+    private func suggestException(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
+                                  ignored: Set<String>, preferredTargetID: String?, context: String) -> Suggestion? {
+        guard !ignored.isEmpty, (2...64).contains(word.count) else { return nil }
+        var matches: [Suggestion] = []
+        for target in layouts where target.id != source.id {
+            guard let converted = source.convert(word, to: target), converted != word else { continue }
+            let lower = WordText.canonical(converted.lowercased())
+            // Also before punctuation the target layout has on these keys (ueuk^ → гугл,).
+            let core = WordText.coreAndSuffix(lower).core
+            guard ignored.contains(lower) || (!core.isEmpty && ignored.contains(core)) else { continue }
+            matches.append(Suggestion(original: word, replacement: converted, target: target, score: 6))
+        }
+        guard !matches.isEmpty else { return nil }
+        let base = WordText.coreAndSuffix(word).core
+        guard rank(word, languages: source.languages) == nil, rank(base, languages: source.languages) == nil,
+              !SystemLexicon.shared.knows(base, languages: source.languages) else { return nil }
+        let preference = contextualPreference(context, candidates: matches) ?? preferredTargetID
+        return matches.first(where: { $0.target.id == preference }) ?? matches[0]
+    }
+
+    /// The typed text may still grow into one of the user's exceptions.
+    private func isExceptionPrefix(_ word: String, ignored: Set<String>) -> Bool {
+        guard !ignored.isEmpty else { return false }
+        let lower = WordText.canonical(word.lowercased())
+        return ignored.contains { $0.count > lower.count && $0.hasPrefix(lower) }
+    }
+
     /// The score of a dictionary word ranked within the 1,000 most common.
     static let everydayWordScore = log10(50_001.0 / 1_000.0)
 
@@ -538,7 +570,7 @@ public final class Detector {
                                    context: String = "", spellingAware: Bool = false) -> Suggestion? {
         let layouts = liveTargets(layouts, source: source)
         guard word.count >= 4, !ignored.contains(word.lowercased()) else { return nil }
-        guard !isNativePrefix(word, languages: source.languages) else { return nil }
+        guard !isNativePrefix(word, languages: source.languages), !isExceptionPrefix(word, ignored: ignored) else { return nil }
         if let address = suggestAddress(word, source: source, layouts: layouts) {
             return Self.isExplicitAddress(address.replacement) && !isValidNativeText(word, source: source) ? address : nil
         }
@@ -565,7 +597,7 @@ public final class Detector {
                                       ignored: Set<String> = [], spellingAware: Bool = false) -> Bool {
         let layouts = liveTargets(layouts, source: source)
         guard word.count >= 4, !ignored.contains(word.lowercased()),
-              !isNativePrefix(word, languages: source.languages) else { return false }
+              !isNativePrefix(word, languages: source.languages), !isExceptionPrefix(word, ignored: ignored) else { return false }
         if let address = suggestAddress(word, source: source, layouts: layouts) {
             return Self.isExplicitAddress(address.replacement) && !isValidNativeText(word, source: source)
         }
@@ -609,7 +641,8 @@ public final class Detector {
     public func suggestAfterPause(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                   ignored: Set<String> = [], preferredTargetID: String? = nil,
                                   context: String = "") -> Suggestion? {
-        guard (2...3).contains(word.count), !isNativePrefix(word, languages: source.languages) else { return nil }
+        guard (2...3).contains(word.count), !isNativePrefix(word, languages: source.languages),
+              !isExceptionPrefix(word, ignored: ignored) else { return nil }
         return suggest(word, source: source, layouts: liveTargets(layouts, source: source), ignored: ignored,
                        preferredTargetID: preferredTargetID, context: context, live: true)
     }

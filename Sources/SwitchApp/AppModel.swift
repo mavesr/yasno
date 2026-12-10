@@ -709,6 +709,14 @@ final class AppModel: ObservableObject {
             }
             // Selecting the layout restarts the input revision; a later Shift counts from here.
             if keystrokeSuffix != nil { receipt?.keystrokes?.revision = monitor.revision }
+            // Nothing can be read back from such a field: the journal at least shows whether the
+            // application kept the layout (Herdr 0.1.20 seemed to put the old one back).
+            if keystrokeSuffix != nil && Diagnostics.active {
+                let pid = editor.pid
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                    Diagnostics.note("layout_after", ["expected": target.id, "layout": KeyboardLayout.currentID(), "pid": Int(pid)])
+                }
+            }
             detail = cycle == nil ? "Исправлено. Короткий Shift — отменить." : "Раскладка: \(target.name). Ещё короткий Shift — следующий язык."
         case .unsupported: detail = "Это поле не поддерживает безопасную замену текста."
         case .failed: detail = "Не удалось подтвердить замену в этом поле."

@@ -31,6 +31,9 @@ jobs:
       - name: Test (Linux app, SwitchCore)
         run: swift test --filter "LinuxAppTests|SwitchCoreTests"
       - name: Release archive
+        env:
+          # Written into the archive: the key diagnostic journals are sent with.
+          YASNO_DIAGNOSTICS_TOKEN: ${{ secrets.YASNO_DIAGNOSTICS_TOKEN }}
         run: sh linux/build-release.sh
       - uses: actions/upload-artifact@v4
         with:

@@ -197,4 +197,15 @@ final class DiagnosticDeliveryTests: XCTestCase {
             .init(method: "GET", ref: commit, status: 200,
                   object: ["sha": DiagnosticDelivery.blobSHA(original), "encoding": "none"])])
     }
+
+    /// The key scripts/build.sh writes: the token reversed, then base64.
+    func testBuiltInKeyDecodes() {
+        let token = "github_pat_11ABCDEFG0123456789_abcdefXYZ"
+        let stored = Data(String(token.reversed()).utf8).base64EncodedString()
+        XCTAssertEqual(DiagnosticService.decodeBuiltIn(stored), token)
+        XCTAssertEqual(DiagnosticService.decodeBuiltIn(stored + "\n"), token)
+        XCTAssertNil(DiagnosticService.decodeBuiltIn(nil))
+        XCTAssertNil(DiagnosticService.decodeBuiltIn("not base64 at all"))
+        XCTAssertNil(DiagnosticService.decodeBuiltIn(Data("a b".utf8).base64EncodedString()))
+    }
 }

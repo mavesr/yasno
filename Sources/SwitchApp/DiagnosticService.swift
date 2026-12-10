@@ -2,8 +2,9 @@ import Cocoa
 import SwiftUI
 
 /// One diagnostic session at a time: on from the status menu, off again from there or by itself
-/// after half an hour. Off, the journal is closed, kept on this Mac and, when a private GitHub
-/// repository and a token are set, committed there as logs/<session>.jsonl.
+/// after half an hour. Off, the journal is closed, kept on this Mac and committed to the private
+/// GitHub repository as logs/<session>.jsonl: with a token saved in the settings, else with the
+/// key built into this copy (scripts/build.sh), so every copy sends with nothing to set up.
 final class DiagnosticService: ObservableObject {
     static let defaultRepo = "mavesr/yasno-diagnostics-logs"
     static let sessionLimit: TimeInterval = 30 * 60
@@ -11,6 +12,8 @@ final class DiagnosticService: ObservableObject {
     @Published private(set) var events = 0
     @Published private(set) var message = ""
     @Published private(set) var hasToken = false
+    /// A token saved in the settings, not only the built-in key.
+    @Published private(set) var hasOwnToken = false
     @Published private(set) var queued = 0
     @Published var repo: String
     var onChange: (() -> Void)?
@@ -42,9 +45,33 @@ final class DiagnosticService: ObservableObject {
             let corrupt = try store!.recover()
             if corrupt > 0 { message = "Повреждённых журналов отложено: \(corrupt)." }
         } catch { message = DiagnosticError.disk.localizedDescription }
-        hasToken = (try? keychain.read()) != nil
+        refreshToken()
         countQueued()
         Diagnostics.sink = { [weak self] row in self?.write(row) }
+        // A journal left by a session Ясно could not send (no network, quit mid-session) goes now.
+        if canSend && queued > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.flush() }
+        }
+    }
+
+    /// The key built into this copy, if its build had one (Info.plist YasnoDiagnosticsKey).
+    static let builtInToken: String? = decodeBuiltIn(Bundle.main.infoDictionary?["YasnoDiagnosticsKey"] as? String)
+
+    /// The key is stored reversed and in base64.
+    static func decodeBuiltIn(_ stored: String?) -> String? {
+        guard let stored, let data = Data(base64Encoded: stored.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let reversed = String(data: data, encoding: .utf8) else { return nil }
+        let token = String(reversed.reversed()).trimmingCharacters(in: .whitespacesAndNewlines)
+        return token.range(of: #"^[A-Za-z0-9_-]{10,255}$"#, options: .regularExpression) != nil ? token : nil
+    }
+
+    /// The token journals are sent with: the saved one, else the built-in key.
+    private func token() throws -> String? { try keychain.read() ?? builtInToken }
+    private let builtInToken: String? = DiagnosticService.builtInToken
+
+    private func refreshToken() {
+        hasOwnToken = (try? keychain.read()) != nil
+        hasToken = hasOwnToken || builtInToken != nil
     }
 
     private func write(_ row: [String: Any]) {
@@ -84,7 +111,8 @@ final class DiagnosticService: ObservableObject {
                 }
                 try keychain.save(clean)
             }
-            hasToken = try keychain.read() != nil
+            _ = try keychain.read()
+            refreshToken()
             UserDefaults.standard.set(value, forKey: "diagnosticRepo")
             repo = value
             message = canSend ? "Сохранено. Журналы будут отправляться в \(value)." : "Сохранено. Журналы остаются на этом Mac."
@@ -142,7 +170,7 @@ final class DiagnosticService: ObservableObject {
         delivery.async { [weak self] in
             guard let self else { return }
             do {
-                guard let token = try self.keychain.read() else { throw DiagnosticError.configuration }
+                guard let token = try self.token() else { throw DiagnosticError.configuration }
                 let files = try self.io.sync { try self.store?.files("queue") ?? [] }
                 let sent = try DiagnosticDelivery().flush(files: files, token: token, fallbackRepo: repo) { file in
                     try self.io.sync { try self.archive(file) }
@@ -193,7 +221,8 @@ struct DiagnosticSettingsView: View {
             Text("Куда отправлять").font(.headline)
             TextField("Приватный репозиторий: владелец/имя", text: $diagnostics.repo).disabled(diagnostics.enabled)
             HStack {
-                Text(diagnostics.hasToken ? "Токен GitHub сохранён в связке ключей." : "Токена нет: журналы остаются на этом Mac.")
+                Text(diagnostics.hasOwnToken ? "Токен GitHub сохранён в связке ключей."
+                     : diagnostics.hasToken ? "Журналы отправляются встроенным ключом Ясно." : "Токена нет: журналы остаются на этом Mac.")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Toggle("Заменить токен", isOn: $replaceToken).toggleStyle(.checkbox).disabled(diagnostics.enabled)

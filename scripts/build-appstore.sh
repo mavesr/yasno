@@ -43,6 +43,8 @@ YASNO_PLIST="$YASNO_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c 'Add :ITSAppUsesNonExemptEncryption bool false' "$YASNO_PLIST"
 # The App Store updates this edition; the GitHub updater stays off.
 /usr/libexec/PlistBuddy -c 'Delete :YasnoUpdateRepository' "$YASNO_PLIST"
+# This edition has no input diagnostics: it carries no key to send journals with.
+/usr/libexec/PlistBuddy -c 'Delete :YasnoDiagnosticsKey' "$YASNO_PLIST" 2>/dev/null || true
 # App Store Connect needs a new build number for every upload of the same version.
 if [[ -n "${YASNO_APPSTORE_BUILD:-}" ]]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $YASNO_APPSTORE_BUILD" "$YASNO_PLIST"

@@ -18,6 +18,14 @@ strip "$STAGE/app/yasno"
 cp -R "$BUILD/Yasno_SwitchCore.resources" "$STAGE/app/"
 cp -R linux/gnome-extension linux/icons "$STAGE/app/"
 cp linux/io.github.mavesr.Yasno.desktop linux/uninstall.sh "$STAGE/app/"
+# The key journals are sent with (docs/diagnostics.md): a token that can write only to the
+# journal repository, from the CI secret, never from the source. Reversed and in base64.
+if [ -n "${YASNO_DIAGNOSTICS_TOKEN:-}" ]; then
+    printf %s "$YASNO_DIAGNOSTICS_TOKEN" | rev | base64 -w0 > "$STAGE/app/diagnostic-key"
+    chmod 644 "$STAGE/app/diagnostic-key"
+else
+    echo "no YASNO_DIAGNOSTICS_TOKEN: this archive sends journals only with a token saved in its settings" >&2
+fi
 cp linux/install.sh "$STAGE/install.sh"
 cp linux/README.txt "$STAGE/README.txt"
 REPORTED=$("$STAGE/app/yasno" --version)

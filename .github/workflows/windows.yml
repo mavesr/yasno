@@ -20,6 +20,9 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+    env:
+      # Built into the executable: the key diagnostic journals are sent with (windows/app/build.rs).
+      YASNO_DIAGNOSTICS_TOKEN: ${{ secrets.YASNO_DIAGNOSTICS_TOKEN }}
     defaults:
       run:
         working-directory: windows

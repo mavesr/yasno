@@ -192,4 +192,18 @@ final class DiagnosticsTests: XCTestCase {
         while service.state.hasToken && Date() < deadline { usleep(10_000) }
         XCTAssertFalse(service.state.hasToken)
     }
+
+    /// The key linux/build-release.sh writes: the token reversed, then base64.
+    func testBuiltInKeyDecodesAndSends() throws {
+        let token = "github_pat_11ABCDEFG0123456789_abcdefXYZ"
+        let stored = Data(String(token.reversed()).utf8).base64EncodedString() + "\n"
+        XCTAssertEqual(DiagnosticService.decodeBuiltIn(stored), token)
+        XCTAssertNil(DiagnosticService.decodeBuiltIn("%%%"))
+        let config = root.appendingPathComponent("config")
+        let service = DiagnosticService(root: root.appendingPathComponent("state"), configDirectory: config, builtInToken: token)
+        XCTAssertTrue(service.state.hasToken)
+        XCTAssertTrue(service.canSend)
+        let plain = DiagnosticService(root: root.appendingPathComponent("state2"), configDirectory: config, builtInToken: nil)
+        XCTAssertFalse(plain.canSend)
+    }
 }

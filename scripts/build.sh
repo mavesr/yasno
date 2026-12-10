@@ -24,8 +24,8 @@ cat > "$YASNO_APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>Ясно</string>
 <key>CFBundleDisplayName</key><string>Ясно</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.2.31</string>
-<key>CFBundleVersion</key><string>43</string>
+<key>CFBundleShortVersionString</key><string>0.2.32</string>
+<key>CFBundleVersion</key><string>44</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>YasnoUpdateRepository</key><string>mavesr/yasno</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
@@ -34,6 +34,16 @@ cat > "$YASNO_APP/Contents/Info.plist" <<'PLIST'
 <key>NSAccessibilityUsageDescription</key><string>Ясно исправляет слово в активном поле и переключает раскладку. Введённый текст не сохраняется и не передаётся.</string>
 </dict></plist>
 PLIST
+# The key Ясно sends diagnostic journals with (docs/diagnostics.md): a token that can write only
+# to the journal repository. It is never in the source: YASNO_DIAGNOSTICS_TOKEN, or the login
+# keychain item yasno-build-diagnostics-token. Stored reversed and in base64 (not a secret then,
+# only not found by a plain search). The App Store edition removes it again.
+YASNO_DIAGNOSTICS_TOKEN="${YASNO_DIAGNOSTICS_TOKEN:-$(security find-generic-password -s yasno-build-diagnostics-token -w 2>/dev/null || true)}"
+if [[ -n "$YASNO_DIAGNOSTICS_TOKEN" ]]; then
+    /usr/libexec/PlistBuddy -c "Add :YasnoDiagnosticsKey string $(print -rn -- "$YASNO_DIAGNOSTICS_TOKEN" | rev | base64)" "$YASNO_APP/Contents/Info.plist"
+else
+    print -u2 'No diagnostics token (YASNO_DIAGNOSTICS_TOKEN or keychain item yasno-build-diagnostics-token): journals of this build are sent only with a token saved in its settings.'
+fi
 swift scripts/make-icon.swift "$YASNO_APP/Contents/Resources"
 iconutil -c icns "$YASNO_APP/Contents/Resources/AppIcon.iconset" -o "$YASNO_APP/Contents/Resources/AppIcon.icns"
 codesign --force --sign "$YASNO_SIGNING_IDENTITY" --timestamp=none --identifier local.yasno.switcher "$YASNO_APP"

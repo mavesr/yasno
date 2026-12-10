@@ -64,10 +64,22 @@ pub fn dpapi_works() -> bool {
         .is_some_and(|open| open == sample)
 }
 
-fn load_token() -> Option<String> {
+include!(concat!(env!("OUT_DIR"), "/diagnostic_key.rs"));
+
+/// The key built into this copy (windows/app/build.rs), if its build had one.
+fn built_in_token() -> Option<String> {
+    let token: String = DIAGNOSTIC_KEY.iter().enumerate()
+        .map(|(i, b)| (b ^ 0x5a ^ (i as u8).wrapping_mul(31)) as char).collect();
+    Some(token).filter(|t| yasno_core::diagnostics::valid_token(t))
+}
+
+fn saved_token() -> Option<String> {
     let data = crypt(&std::fs::read(token_file()).ok()?, false)?;
     String::from_utf8(data).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
+
+/// The token journals are sent with: the one saved in the settings, else the built-in key.
+fn load_token() -> Option<String> { saved_token().or_else(built_in_token) }
 
 fn save_token(token: &str) -> bool {
     let file = token_file();
@@ -120,6 +132,13 @@ fn post(hwnd: usize, message: u32, state: &State, text: Option<String>) {
 fn run(commands: Receiver<Command>, hwnd: usize, message: u32, repo: String) {
     let mut service = Service::new(&root(), repo, load_token().is_some());
     post(hwnd, message, &service.state, None);
+    // A journal left by a session that could not be sent (no network, quit mid-session) goes now.
+    if service.state.can_send() && service.state.queued > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Some(token) = load_token() {
+            if let Some(text) = service.flush(&mut GitHub { token }, None) { service.state.message = text.clone(); post(hwnd, message, &service.state, Some(text)); }
+        }
+    }
     let mut deadline: Option<Instant> = None;
     let seed = u64::from(std::process::id());
     loop {

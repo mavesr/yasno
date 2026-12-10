@@ -239,8 +239,9 @@ enum DiagnosticDelivery {
 }
 
 /// One diagnostic session at a time: on from the tray or the window, off again from there or by
-/// itself after half an hour. Off, the journal is closed, kept here and, when a private GitHub
-/// repository and a token are set, committed there as logs/linux/<session>.jsonl.
+/// itself after half an hour. Off, the journal is closed, kept here and committed to the private
+/// GitHub repository as logs/linux/<session>.jsonl: with a token saved in the settings, else with
+/// the key built into this copy (app/diagnostic-key, written by linux/build-release.sh).
 public final class DiagnosticService {
     public static let defaultRepo = "mavesr/yasno-diagnostics-logs"
     static let sessionLimit: TimeInterval = 30 * 60
@@ -278,9 +279,11 @@ public final class DiagnosticService {
         return base.appendingPathComponent("yasno/diagnostics")
     }
 
-    public init(root: URL = DiagnosticService.defaultRoot, configDirectory: URL = Settings.configDirectory) {
+    public init(root: URL = DiagnosticService.defaultRoot, configDirectory: URL = Settings.configDirectory,
+                builtInToken: String? = DiagnosticService.builtInToken) {
         self.root = root
         self.configDirectory = configDirectory
+        self.builtInToken = builtInToken
         queue.sync {
             journal = try? DiagnosticJournal(root: root)
             journal?.recover()
@@ -295,15 +298,39 @@ public final class DiagnosticService {
             lock.unlock()
         }
         Diagnostics.sink = { [weak self] row in self?.write(row) }
+        // A journal left by a session that could not be sent (no network, quit mid-session) goes now.
+        if canSend && state.queued > 0 {
+            queue.asyncAfter(deadline: .now() + 5) { [weak self] in self?.flushNow(prefix: nil) }
+        }
+    }
+
+    private let builtInToken: String?
+
+    /// The key built into this copy: app/diagnostic-key beside the executable, if its build had one.
+    public static let builtInToken: String? = {
+        guard let folder = Bundle.main.executableURL?.resolvingSymlinksInPath().deletingLastPathComponent(),
+              let stored = try? String(contentsOf: folder.appendingPathComponent("diagnostic-key"), encoding: .utf8) else { return nil }
+        return decodeBuiltIn(stored)
+    }()
+
+    /// The key is stored reversed and in base64 (only not found by a plain search).
+    public static func decodeBuiltIn(_ stored: String) -> String? {
+        guard let data = Data(base64Encoded: stored.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let reversed = String(data: data, encoding: .utf8) else { return nil }
+        let token = String(reversed.reversed()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (10...255).contains(token.count),
+              token.unicodeScalars.allSatisfy({ CharacterSet.alphanumerics.contains($0) && $0.isASCII || $0 == "_" || $0 == "-" }) else { return nil }
+        return token
     }
 
     private var settingsURL: URL { configDirectory.appendingPathComponent("diagnostics.json") }
     private var tokenURL: URL { configDirectory.appendingPathComponent("diagnostic-token") }
 
+    /// The saved token, else the built-in key.
     private func readToken() -> String? {
-        guard let text = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+        guard let text = try? String(contentsOf: tokenURL, encoding: .utf8) else { return builtInToken }
         let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return token.isEmpty ? nil : token
+        return token.isEmpty ? builtInToken : token
     }
 
     public var canSend: Bool { let s = state; return s.hasToken && DiagnosticDelivery.validRepo(s.repo) }

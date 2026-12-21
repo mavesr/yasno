@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use serde_json::{json, Map, Value};
 use yasno_core::diagnostics::{State as DiagnosticState, SECRET};
-use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer};
+use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer, NOT_CHECKED};
 use yasno_core::typing::Check;
 use yasno_core::{Detector, KeyboardLayout};
 
@@ -601,13 +601,41 @@ impl App {
     fn on_focus(&mut self, hwnd: usize, object: i32, child: i32) {
         // Browsers repeat focus events for the same field; only a real change resets.
         if self.last_focus == (hwnd, object, child) { return; }
+        let same_window = self.last_focus.0 == hwnd;
         self.last_focus = (hwnd, object, child);
         self.field_generation += 1;
         let _ = self.inspector.send(field::Request { generation: self.field_generation, describe: self.diagnostic.enabled });
+        // A suggestion highlighted under the field, or another field: UI Automation will say.
+        if same_window && self.engine.doubt_focus() { return; }
+        self.enter_field();
+    }
+
+    /// What has the focus now, as UI Automation sees it.
+    fn on_field(&mut self, field: field::Field) {
+        if field.generation != self.field_generation { return; }
+        if self.engine.doubts_focus() {
+            if field.same_field {
+                if let Some(mut description) = field.description {
+                    description["suggestion"] = json!(true);
+                    self.note("field", || description);
+                }
+                self.context_call(|e, ctx| e.focus_kept(ctx));
+                return;
+            }
+            self.enter_field();
+        }
+        // Nothing typed into a password field is kept, edited or recorded.
+        self.engine.set_redact((field.password || field.secret).then_some(SECRET));
+        self.engine.set_editable(!field.password);
+        if let Some(description) = field.description { self.note("field", || description); }
+    }
+
+    /// Another field, window or application has the focus.
+    fn enter_field(&mut self) {
         // The word typed before belongs to the field left behind: noted with its own rules.
         self.context_call(|e, ctx| e.focus_changed(ctx));
         // Until UI Automation has said what the new field is, nothing typed there is recorded.
-        self.engine.set_redact(Some("not recorded: field not checked yet"));
+        self.engine.set_redact(Some(NOT_CHECKED));
         self.engine.set_editable(false);
         self.reload_layouts_if_changed();
         let Some(target) = layouts::foreground() else { self.note("focus", || json!({"window": false})); return };
@@ -758,12 +786,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_APP_FIELD => {
             let field = Box::from_raw(lparam as *mut field::Field);
-            with_app(|app| if field.generation == app.field_generation {
-                // Nothing typed into a password field is kept, edited or recorded.
-                app.engine.set_redact((field.password || field.secret).then_some(SECRET));
-                app.engine.set_editable(!field.password);
-                if let Some(description) = field.description { app.note("field", || description); }
-            });
+            with_app(|app| app.on_field(*field));
             0
         }
         WM_APP_DIAGNOSTICS => {

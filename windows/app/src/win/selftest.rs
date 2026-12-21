@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -300,21 +300,25 @@ fn browser_case(window: HWND) -> (String, bool) {
 }
 
 /// A left click in the empty part of the field: the caret goes to the end of the text.
-fn click() {
+fn click() -> String {
     let edit = EDIT.load(Ordering::SeqCst) as HWND;
     let mouse = |flags: u32| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
         dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    let mut sent = 0;
     unsafe {
         let mut place: RECT = std::mem::zeroed();
         GetWindowRect(edit, &mut place);
-        SetCursorPos(place.right - 60, place.bottom - 40);
+        let moved = SetCursorPos(place.right - 60, place.bottom - 40);
         std::thread::sleep(Duration::from_millis(100));
         for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
-            SendInput(1, &mouse(flags), std::mem::size_of::<INPUT>() as i32);
+            sent += SendInput(1, &mouse(flags), std::mem::size_of::<INPUT>() as i32);
             std::thread::sleep(Duration::from_millis(30));
         }
+        let mut at: POINT = std::mem::zeroed();
+        GetCursorPos(&mut at);
+        std::thread::sleep(Duration::from_millis(300));
+        format!("moved {moved}, sent {sent} of 2, pointer {},{} in {},{}..{},{}", at.x, at.y, place.left, place.top, place.right, place.bottom)
     }
-    std::thread::sleep(Duration::from_millis(200));
 }
 
 /// The mouse is watched only while a click matters, and a keyboard hook that Windows took away
@@ -333,22 +337,25 @@ fn hook_cases(window: HWND) -> (String, bool) {
     let watches_mouse = || state(window).contains("mouse=true");
 
     start();
-    press(&strokes("ghbdt", false), 40);
+    press(&strokes("hello", false), 40);
     std::thread::sleep(Duration::from_millis(200));
     check("the mouse is watched in a word", watches_mouse(), state(window));
-    click();
-    check("and no more after a click", !watches_mouse(), state(window));
-    press(&strokes("n ", false), 40);
-    std::thread::sleep(Duration::from_millis(1000));
-    check("a click ends the word", text() == "ghbdtn ", format!("{:?}", text()));
+    let clicked = click();
+    check("and no more after a click", !watches_mouse(), format!("{} {clicked}", state(window)));
+    // A Shift tap switches the word at the caret; after a click it is not known.
+    press(&strokes("⇧", false), 40);
+    std::thread::sleep(Duration::from_millis(500));
+    check("a click ends the word", text() == "hello", format!("{:?}", text()));
 
     start();
     unsafe { SendMessageW(window, WM_DIAGNOSE, 4, 0); }
-    press(&strokes("ghbdtn ", false), 40);
-    let lost = text();
-    check("without the hook a word stays", lost == "ghbdtn ", format!("{lost:?}"));
-    // The next check, every 5 s, sees that keys went down and the hook was not called.
-    std::thread::sleep(Duration::from_millis(5600));
+    // The check every 5 s sees that keys went down and the hook was not called. The first one
+    // after the loss may still have been called before it.
+    for round in 0..2 {
+        press(&strokes("ghbdtn ", false), 40);
+        if round == 0 { check("without the hook a word stays", text() == "ghbdtn ", format!("{:?}", text())); }
+        std::thread::sleep(Duration::from_millis(5600));
+    }
     start();
     press(&strokes("ghbdtn ", false), 40);
     std::thread::sleep(Duration::from_millis(1500));

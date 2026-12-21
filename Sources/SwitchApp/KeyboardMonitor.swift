@@ -63,6 +63,8 @@ final class KeyboardMonitor {
     private var boundaryShiftGesture = ShiftTapGesture() // Tap-side reservation only; under lock.
     private let lock = NSLock()
     private var generation: UInt64 = 0
+    /// Revisions connected by focus notifications alone: no key, click or reset between them.
+    private var focusOnly: (from: UInt64, to: UInt64) = (0, 0)
     private var gated = false
     // The tap reserves a boundary before the main queue can process it. Otherwise a
     // blocked UI thread lets later keys reach a temporarily selected word.
@@ -143,9 +145,24 @@ final class KeyboardMonitor {
         return true
     }
 
-    func commitGate(revision: UInt64) -> Bool {
+    /// Nothing was typed or clicked since `revision`; the focus may have been announced elsewhere.
+    /// A web field that shows suggestions announces each one while the user types, and that must
+    /// not stop an edit which reads the field and checks its focus at every step. An edit made
+    /// blind needs the revision itself.
+    func noInputSince(_ revision: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard gated, generation == revision else { return false }
+        return isCurrent(revision, allowingFocus: true)
+    }
+
+    /// Caller holds lock.
+    private func isCurrent(_ revision: UInt64, allowingFocus: Bool) -> Bool {
+        generation == revision
+            || allowingFocus && generation == focusOnly.to && (focusOnly.from...focusOnly.to).contains(revision)
+    }
+
+    func commitGate(revision: UInt64, focusVerified: Bool = false) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard gated, isCurrent(revision, allowingFocus: focusVerified) else { return false }
         committing = true
         lastProgress = clock()
         return true
@@ -179,10 +196,14 @@ final class KeyboardMonitor {
     /// application does so 60–300 ms after the activation notification, often once the user has
     /// started typing: those keys went to the field that has the focus now. The word is kept and
     /// marked (see Token.focusMoved); a word already finished is no longer at the caret, and
-    /// work in flight for the old focus is invalidated.
+    /// work in flight for the old focus is invalidated unless it verifies the field (noInputSince).
     func focusChanged() {
         dispatchPrecondition(condition: .onQueue(.main))
-        lock.lock(); generation &+= 1; lock.unlock()
+        lock.lock()
+        if focusOnly.to != generation { focusOnly.from = generation }
+        generation &+= 1
+        focusOnly.to = generation
+        lock.unlock()
         completedToken = nil
         if !token.isEmpty { focusMovedDuringWord = true }
         onCancelAnalysis?()

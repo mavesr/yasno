@@ -310,7 +310,7 @@ final class AppModel: ObservableObject {
         focusObserver = nil
         observedPID = pid
         focusedElement = nil
-        accessibilityQueue.async { AccessibleEditor.prepareApplication(pid: pid) }
+        accessibilityQueue.async { AccessibleEditor.forgetField(); AccessibleEditor.prepareApplication(pid: pid) }
         var observer: AXObserver?
         // The notification carries the new element; no AX request is made on main.
         let callback: AXObserverCallback = { _, element, notification, context in
@@ -321,6 +321,8 @@ final class AppModel: ObservableObject {
                 if let previous = model.focusedElement, CFEqual(element, previous) { return }
                 sameElement = false
                 model.focusedElement = element
+                let pid = model.observedPID
+                model.accessibilityQueue.async { AccessibleEditor.rememberField(element, pid: pid) }
             } else { sameElement = true; model.focusedElement = nil }
             // Not a reset: an application announces its focus 60–300 ms after coming to the
             // front, and the first letters of a word typed meanwhile used to be lost with it.
@@ -423,9 +425,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard whileTyping else { correct(token, whileTyping: false); return }
-        // A terminal does not say when it asks for a password (sudo, ssh): a word is corrected
-        // there only once Space ends it, never while it is typed.
-        guard !AccessibleEditor.isTerminal(pid: token.pid) else { return }
+        guard !AccessibleEditor.hidesPasswords(pid: token.pid) else { return }
         // Typing pauses are frequent and almost always negative, so check before
         // gating: a negative result never holds input. A key typed meanwhile changes
         // the revision, beginGate refuses, and the next pause retries.
@@ -478,7 +478,7 @@ final class AppModel: ObservableObject {
         let gateStart = ProcessInfo.processInfo.systemUptime
         worker.async { [self] in
             defer { DispatchQueue.main.async { self.monitor.endGate(revision: token.revision) } }
-            guard self.monitor.revision == token.revision else { return }
+            guard self.monitor.noInputSince(token.revision) else { return }
             // Live ticks were checked with mayCorrect before the gate.
             guard whileTyping || self.detector.mayCorrect(request) else {
                 Diagnostics.note("no_suggestion", Self.diagnostic(token, live: false, ["reason": "dictionaries see no other layout",
@@ -496,8 +496,8 @@ final class AppModel: ObservableObject {
             }
             guard !outOfTime("focus lookup") else { return }
             let lookupStart = ProcessInfo.processInfo.systemUptime
-            guard self.monitor.revision == token.revision,
-                  let editor = AccessibleEditor.focused(pid: token.pid) else {
+            guard self.monitor.noInputSince(token.revision),
+                  let editor = AccessibleEditor.focused(pid: token.pid, typed: true) else {
                 Trace.correction.info("no focused field pid=\(token.pid) live=\(whileTyping) after \(Trace.milliseconds(since: lookupStart)) ms")
                 if self.monitor.revision == token.revision {
                     Diagnostics.noteFocusLookup("no_field", pid: token.pid, extra: Self.diagnostic(token, live: whileTyping))
@@ -548,16 +548,19 @@ final class AppModel: ObservableObject {
             // while later physical input is held, including a word with no trailing space.
             let caretStart = ProcessInfo.processInfo.systemUptime
             guard let caret = editor.waitForCaret(after: token, deadline: deadline,
-                stillValid: { self.monitor.revision == token.revision }) else {
+                stillValid: { self.monitor.noInputSince(token.revision) }) else {
                 let stale = self.monitor.revision != token.revision
                 Trace.correction.info("no caret pid=\(token.pid) live=\(whileTyping) stale=\(stale) lookup=\(lookup) ms canvas=\(canvas) ms wait=\(Trace.milliseconds(since: caretStart)) ms")
                 if !stale {
                     let next = token.focusMoved ? "none: focus moved" : editor.exposesNoText ? "keystrokes: field shows no text"
                         : whileTyping ? "live corrections blocked for 30 s" : "none"
                     Diagnostics.noteField("no_caret", element: editor.element, pid: token.pid, extra: Self.diagnostic(token, live: whileTyping, [
-                        "expected_before_caret": suffix, "waited_ms": Trace.milliseconds(since: caretStart), "next": next]))
+                        "expected_before_caret": suffix, "waited_ms": Trace.milliseconds(since: caretStart),
+                        "suggestions": editor.showsSuggestions, "next": next]))
                 }
                 // The focus moved while the word was typed: the field may simply not hold it.
+                // Nor is the field the focus came from: it is not asked again for every word.
+                if editor.showsSuggestions { AccessibleEditor.forgetField(); return }
                 guard !stale, !token.focusMoved else { return }
                 // Another editor drawn on a canvas: the field still shows nothing typed.
                 if editor.exposesNoText {
@@ -569,6 +572,7 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
+            editor.remember()
             Trace.correction.info("caret found pid=\(token.pid) live=\(whileTyping) lookup=\(lookup) ms canvas=\(canvas) ms wait=\(Trace.milliseconds(since: caretStart)) ms")
             let suffixRange = CFRange(location: caret.location - suffix.utf16.count, length: suffix.utf16.count)
             guard !outOfTime("context read") else { return }
@@ -592,13 +596,13 @@ final class AppModel: ObservableObject {
             }
             let range = CFRange(location: suffixRange.location, length: token.text.utf16.count)
             let result = editor.replace(range: range, expected: token.text, replacement: suggestion.replacement,
-                                        caret: caret, stillValid: { self.monitor.revision == token.revision && !IsSecureEventInputEnabled() },
-                                        commit: { self.monitor.commitGate(revision: token.revision) }, deadline: deadline, receiver: receiver())
+                                        caret: caret, stillValid: { self.monitor.noInputSince(token.revision) && !IsSecureEventInputEnabled() },
+                                        commit: { self.monitor.commitGate(revision: token.revision, focusVerified: true) }, deadline: deadline, receiver: receiver())
             let panel = inPanel()
             Trace.correction.info("edit pid=\(token.pid) live=\(whileTyping) result=\(String(describing: result), privacy: .public) total=\(Trace.milliseconds(since: lookupStart)) ms")
             let edit = Self.diagnostic(token, live: whileTyping, [
                 "result": String(describing: result), "replacement": suggestion.replacement, "target": suggestion.target.id,
-                "panel": panel, "total_ms": Trace.milliseconds(since: lookupStart)])
+                "panel": panel, "suggestions": editor.showsSuggestions, "total_ms": Trace.milliseconds(since: lookupStart)])
             if case .success = result { Diagnostics.note("edit", edit) }
             else { Diagnostics.noteField("edit", element: editor.element, pid: token.pid, extra: edit) }
             DispatchQueue.main.async {
@@ -617,7 +621,7 @@ final class AppModel: ObservableObject {
             return
         }
         guard let edit = Self.keystrokeEdit(for: token, suggestion: suggestion, source: source,
-                                            blind: AccessibleEditor.blind || editor.pressesKeys),
+                                            blind: editor.standsForField),
               monitor.revision == token.revision, !IsSecureEventInputEnabled(),
               monitor.commitGate(revision: token.revision) else {
             Diagnostics.note("skipped", Self.diagnostic(token, live: whileTyping, [
@@ -831,12 +835,13 @@ final class AppModel: ObservableObject {
                     self.switchLayoutOnly(sourceID: sourceID, layouts: layouts, bundleID: app.bundleIdentifier)
                 }
             }
-            guard let editor = AccessibleEditor.focused(pid: app.processIdentifier) else {
+            // The word just typed or the last edit, still at the caret, shows which field has the keys.
+            guard let editor = AccessibleEditor.focused(pid: app.processIdentifier, typed: expectedToken != nil || receipt != nil) else {
                 if expectedToken == nil { switchOnly() }
                 return
             }
             // A keystroke edit is undone with keystrokes too: such a field has nothing to read back.
-            if editor.isCanvasTypingTarget || (receipt?.keystrokes != nil && receipt.map { CFEqual($0.editor.element, editor.element) } == true) {
+            if editor.isCanvasTypingTarget || (!editor.showsSuggestions && receipt?.keystrokes != nil && receipt.map { CFEqual($0.editor.element, editor.element) } == true) {
                 // Some keys of the word may have gone to another field: nothing to erase by count.
                 guard expectedToken?.focusMoved != true else { return }
                 if !self.manualByKeystrokes(editor: editor, expectedToken: expectedToken, receipt: receipt, revision: revision,
@@ -846,10 +851,12 @@ final class AppModel: ObservableObject {
                 return
             }
             let caret: CFRange?
+            var typedHere = false // The typed word was read back right before the caret.
             if let expectedToken, expectedToken.pid == app.processIdentifier, expectedToken.sourceID == sourceID {
-                caret = editor.waitForCaret(after: expectedToken, deadline: deadline, stillValid: { self.monitor.revision == revision })
+                typedHere = true
+                caret = editor.waitForCaret(after: expectedToken, deadline: deadline, stillValid: { self.monitor.noInputSince(revision) })
             } else { caret = editor.selection }
-            guard let caret, self.monitor.revision == revision else {
+            guard let caret, self.monitor.noInputSince(revision) else {
                 if expectedToken == nil { switchOnly() }
                 return
             }
@@ -863,8 +870,8 @@ final class AppModel: ObservableObject {
                     let receiver = editor.keyReceiver
                     let result = editor.replace(range: receipt.range, expected: receipt.replacement,
                                                 replacement: converted, caret: caret,
-                                                stillValid: { self.monitor.revision == revision && !IsSecureEventInputEnabled() },
-                                                commit: { self.monitor.commitGate(revision: revision) }, deadline: deadline, receiver: receiver)
+                                                stillValid: { self.monitor.noInputSince(revision) && !IsSecureEventInputEnabled() },
+                                                commit: { self.monitor.commitGate(revision: revision, focusVerified: true) }, deadline: deadline, receiver: receiver)
                     let panel = AccessibleEditor.takesKeysInPanel(receiver: receiver, pid: editor.pid)
                     DispatchQueue.main.async {
                         self.handle(result, editor: editor, range: receipt.range, caret: caret, original: receipt.original,
@@ -879,8 +886,8 @@ final class AppModel: ObservableObject {
                 let receiver = editor.keyReceiver
                 let result = editor.replace(range: receipt.range, expected: receipt.replacement,
                                             replacement: receipt.original, caret: caret,
-                                            stillValid: { self.monitor.revision == revision && !IsSecureEventInputEnabled() },
-                                            commit: { self.monitor.commitGate(revision: revision) }, deadline: deadline, receiver: receiver)
+                                            stillValid: { self.monitor.noInputSince(revision) && !IsSecureEventInputEnabled() },
+                                            commit: { self.monitor.commitGate(revision: revision, focusVerified: true) }, deadline: deadline, receiver: receiver)
                 DispatchQueue.main.async {
                     if result == .success || result == .replaced {
                         guard let origin = layouts.first(where: { $0.id == receipt.sourceID }) else { return }
@@ -901,7 +908,9 @@ final class AppModel: ObservableObject {
                 return
                 }
             }
-            guard let source = layouts.first(where: { $0.id == sourceID }) else { switchOnly(); return }
+            // Without a typed word nothing shows that the keys go to the field behind the suggestions.
+            guard typedHere || !editor.showsSuggestions,
+                  let source = layouts.first(where: { $0.id == sourceID }) else { switchOnly(); return }
             var range = caret
             var text: String
             if caret.length > 0 {
@@ -928,8 +937,8 @@ final class AppModel: ObservableObject {
             let cycle = LayoutCycle(layoutIDs: compatible.map(\.id), startingID: sourceID, firstTargetID: candidate.target.id)
             let receiver = editor.keyReceiver
             let result = editor.replace(range: range, expected: text, replacement: candidate.replacement, caret: caret,
-                                        stillValid: { self.monitor.revision == revision && !IsSecureEventInputEnabled() },
-                                        commit: { self.monitor.commitGate(revision: revision) }, deadline: deadline, receiver: receiver)
+                                        stillValid: { self.monitor.noInputSince(revision) && !IsSecureEventInputEnabled() },
+                                        commit: { self.monitor.commitGate(revision: revision, focusVerified: true) }, deadline: deadline, receiver: receiver)
             let panel = AccessibleEditor.takesKeysInPanel(receiver: receiver, pid: editor.pid)
             DispatchQueue.main.async {
                 self.handle(result, editor: editor, range: range, caret: caret, original: text,

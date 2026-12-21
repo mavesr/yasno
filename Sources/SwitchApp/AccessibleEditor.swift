@@ -1,6 +1,7 @@
 import Cocoa
 import ApplicationServices
 import Carbon
+import os
 import SwitchCore
 
 /// Only edits an exact, re-validated range. Never replaces the entire field or uses the clipboard.
@@ -9,6 +10,9 @@ struct AccessibleEditor {
     static let operationTimeout: TimeInterval = 0.5
     let element: AXUIElement
     let pid: pid_t
+    /// The focus is on a suggestion shown for this field (see `focused`): only the typed text,
+    /// read back, shows that the keys go here. Never edited blind.
+    var showsSuggestions = false
 
     /// The App Store build runs in the App Sandbox, which refuses AX requests to other
     /// applications (kAXErrorCannotComplete) while posting keys still works. There every
@@ -149,7 +153,36 @@ struct AccessibleEditor {
         return overlay
     }
 
-    static func focused(pid: pid_t) -> AccessibleEditor? {
+    /// The last field of the application in front that takes text. Set when the focus is announced
+    /// (off main: it asks the field) and when a word was found in it.
+    private static let lastField = OSAllocatedUnfairLock<AccessibleEditor?>(uncheckedState: nil)
+
+    static func forgetField() { lastField.withLockUnchecked { $0 = nil } }
+
+    /// Never on main.
+    static func rememberField(_ element: AXUIElement, pid: pid_t) {
+        AXUIElementSetMessagingTimeout(element, 0.12)
+        let editor = AccessibleEditor(element: element, pid: pid)
+        if editor.canSelect, !editor.isPassword { editor.remember() }
+    }
+
+    func remember() {
+        let field = AccessibleEditor(element: element, pid: pid)
+        Self.lastField.withLockUnchecked { $0 = field }
+    }
+
+    /// The field that has the keys. In a web field with a list of suggestions (an address form,
+    /// a search box) the page moves the reported focus to the highlighted suggestion while the
+    /// keys still go to the field. With `typed` true the caller goes on only if it finds the word
+    /// it knows right before the caret, so the field the focus came from may answer instead.
+    static func focused(pid: pid_t, typed: Bool) -> AccessibleEditor? {
+        guard let editor = reportedFocus(pid: pid) else { return nil }
+        guard typed, !editor.standsForField, let field = lastField.withLockUnchecked({ $0 }), field.pid == pid,
+              !CFEqual(field.element, editor.element), !editor.canSelect else { return editor }
+        return AccessibleEditor(element: field.element, pid: pid, showsSuggestions: true)
+    }
+
+    private static func reportedFocus(pid: pid_t) -> AccessibleEditor? {
         guard typingApplication()?.processIdentifier == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         // No field can be inspected: the application stands in for its focused field.
@@ -168,13 +201,17 @@ struct AccessibleEditor {
         let element: AXUIElement
         if let global, belongsToApplication(global, pid: pid) { element = global }
         else if let local = focusedElement(of: app) { element = local }
-        else { return nil }
+        else { return isUnreadable(pid: pid) ? AccessibleEditor(element: app, pid: pid) : nil }
         guard typingApplication()?.processIdentifier == pid else { return nil }
         AXUIElementSetMessagingTimeout(element, 0.12)
+        let editor = AccessibleEditor(element: element, pid: pid)
+        return editor.isPassword ? nil : editor
+    }
+
+    private var isPassword: Bool {
         var subrole: CFTypeRef?
         AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        guard subrole as? String != kAXSecureTextFieldSubrole else { return nil }
-        return AccessibleEditor(element: element, pid: pid)
+        return subrole as? String == kAXSecureTextFieldSubrole
     }
 
     private static func belongsToApplication(_ element: AXUIElement, pid: pid_t) -> Bool {
@@ -218,6 +255,26 @@ struct AccessibleEditor {
     static func pressesKeys(pid: pid_t) -> Bool { showsRemoteScreen(pid: pid) || isTerminal(pid: pid) }
 
     var pressesKeys: Bool { Self.pressesKeys(pid: pid) }
+
+    /// Steam draws its windows in a web view that shows Accessibility no fields at all: every word
+    /// typed there was given up. Only the applications listed here are edited without a field to
+    /// read: elsewhere (a game) the Backspaces would do something else.
+    static let unreadableBundleIDs: Set<String> = ["com.valvesoftware.steam", "com.valvesoftware.steam.helper"]
+
+    static func isUnreadable(bundleID: String?) -> Bool { unreadableBundleIDs.contains(bundleID ?? "") }
+
+    static func isUnreadable(pid: pid_t) -> Bool {
+        isUnreadable(bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+    }
+
+    /// The application stands in for a field that cannot be read, so the word is erased by count.
+    var standsForField: Bool {
+        Self.blind || pressesKeys || Self.isUnreadable(pid: pid) && CFEqual(element, AXUIElementCreateApplication(pid))
+    }
+
+    /// The application may be asking for a password without saying so (sudo and ssh in a
+    /// terminal): a word is corrected there only once Space ends it, never while it is typed.
+    static func hidesPasswords(pid: pid_t) -> Bool { isTerminal(pid: pid) || isUnreadable(pid: pid) }
 
     /// Open and Save panels run in an AppKit service. Their fields appear in the host
     /// application's AX tree, but keys posted to the host never reach them.
@@ -271,8 +328,8 @@ struct AccessibleEditor {
     /// holds only zero-width placeholders, never the text, so it can be edited only with
     /// keystrokes. Its frame carries a known class, recognised without waiting for a caret.
     var isCanvasTypingTarget: Bool {
-        if Self.blind || pressesKeys { return true }
-        guard exposesNoText else { return false }
+        if standsForField { return true }
+        guard !showsSuggestions, exposesNoText else { return false }
         var current = element
         for _ in 0..<3 {
             var raw: CFTypeRef?
@@ -360,7 +417,7 @@ struct AccessibleEditor {
     }
 
     func isFocused() -> Bool {
-        guard let current = Self.focused(pid: pid) else { return false }
+        guard let current = Self.focused(pid: pid, typed: true) else { return false }
         return CFEqual(current.element, element)
     }
 

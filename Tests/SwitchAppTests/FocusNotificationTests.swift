@@ -106,6 +106,35 @@ final class FocusNotificationTests: XCTestCase {
         XCTAssertEqual(rig.completed.map(\.focusMoved), [false])
     }
 
+    /// An address form in Dia announced a suggestion after every key, and each one stopped the edit.
+    func testFocusAloneDoesNotStopAnEditThatReadsTheField() async throws {
+        let rig = Rig(layouts: try layouts())
+        for code in privet { rig.send(try key(code)) }
+        rig.send(try key(49)); await flush()
+        let word = try XCTUnwrap(rig.completed.first)
+        XCTAssertTrue(rig.monitor.beginGate(revision: word.revision))
+        rig.monitor.focusChanged(); rig.monitor.focusChanged()
+        XCTAssertTrue(rig.monitor.noInputSince(word.revision))
+        XCTAssertFalse(rig.monitor.commitGate(revision: word.revision), "a blind edit needs the focus where it was")
+        XCTAssertTrue(rig.monitor.commitGate(revision: word.revision, focusVerified: true))
+        rig.monitor.reset()
+        XCTAssertFalse(rig.monitor.noInputSince(word.revision))
+        XCTAssertFalse(rig.monitor.commitGate(revision: word.revision, focusVerified: true))
+        rig.monitor.endGate(revision: word.revision)
+    }
+
+    func testAKeyBeforeTheFocusChangeIsStillNewInput() async throws {
+        let rig = Rig(layouts: try layouts())
+        rig.send(try key(privet[0])); await flush()
+        let revision = rig.monitor.revision
+        rig.monitor.focusChanged()
+        XCTAssertTrue(rig.monitor.noInputSince(revision))
+        rig.send(try key(privet[1])); await flush()
+        XCTAssertFalse(rig.monitor.noInputSince(revision))
+        rig.monitor.focusChanged()
+        XCTAssertFalse(rig.monitor.noInputSince(revision), "a key came between the two focus changes")
+    }
+
     func testBlindKeystrokeEditIsRefusedForAMarkedWord() throws {
         let (abc, ru) = try (layouts()[0], layouts()[1])
         var token = KeyboardMonitor.Token(text: "ghbdtn", suffix: " ", sourceID: abc.id, pid: 1, revision: 0)

@@ -1,4 +1,5 @@
 import XCTest
+import ApplicationServices
 import SwitchCore
 @testable import SwitchApp
 
@@ -16,5 +17,18 @@ final class TerminalTests: XCTestCase {
 
     func testOurOwnProcessIsNoTerminal() {
         XCTAssertFalse(AccessibleEditor.pressesKeys(pid: ProcessInfo.processInfo.processIdentifier))
+    }
+
+    /// 0.2.33: Steam shows Accessibility no focused field, and every word typed there was given up.
+    func testSteamIsEditedWithoutAFieldAndGamesAreNot() {
+        XCTAssertTrue(AccessibleEditor.isUnreadable(bundleID: "com.valvesoftware.steam.helper"))
+        XCTAssertTrue(AccessibleEditor.isUnreadable(bundleID: "com.valvesoftware.steam"))
+        for id in ["com.valvesoftware.dota2", "com.apple.TextEdit", "", nil] {
+            XCTAssertFalse(AccessibleEditor.isUnreadable(bundleID: id), id ?? "nil")
+        }
+        // An ordinary application is never the field itself.
+        let own = ProcessInfo.processInfo.processIdentifier
+        XCTAssertFalse(AccessibleEditor(element: AXUIElementCreateApplication(own), pid: own).standsForField)
+        XCTAssertFalse(AccessibleEditor.hidesPasswords(pid: own))
     }
 }

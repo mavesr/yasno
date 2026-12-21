@@ -28,28 +28,37 @@ struct AccessibleEditor {
     private static let preparedLock = NSLock()
     private static var prepared: [pid_t: CFString] = [:]
 
-    static func prepareApplication(pid: pid_t) {
-        guard !blind else { return }
+    /// False while the application is too busy to answer, as it is when it has just been started:
+    /// ask again later.
+    @discardableResult static func prepareApplication(pid: pid_t) -> Bool {
+        guard !blind else { return true }
         preparedLock.lock(); let known = prepared[pid]; preparedLock.unlock()
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
         // Another copy of Ясно (a test build) turns the mode off when it quits, and the field
         // disappears again: an application prepared earlier is checked each time it comes forward.
         if let known {
-            if !needsReassertion(known, of: app) { return }
-            _ = AXUIElementSetAttributeValue(app, known, kCFBooleanTrue)
-            return
+            return needsReassertion(known, of: app) ? enable(known, in: app, pid: pid) : true
         }
         let running = NSRunningApplication(processIdentifier: pid)
         var settable = DarwinBoolean(false)
         let supported = AXUIElementIsAttributeSettable(app, "AXManualAccessibility" as CFString, &settable) == .success
             && settable.boolValue
         guard let attribute = attribute(bundleID: running?.bundleIdentifier, bundleURL: running?.bundleURL,
-                                        manualSettable: supported) else { return }
-        // The shell may report an error even though it switched modes; the mode is what counts.
-        let mode = Self.attribute(attribute, after: AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue))
-        if mode != attribute { _ = AXUIElementSetAttributeValue(app, mode, kCFBooleanTrue) }
+                                        manualSettable: supported) else { return true }
+        return enable(attribute, in: app, pid: pid)
+    }
+
+    private static func enable(_ attribute: CFString, in app: AXUIElement, pid: pid_t) -> Bool {
+        var result = AXUIElementSetAttributeValue(app, attribute, kCFBooleanTrue)
+        let mode = Self.attribute(attribute, after: result)
+        if mode != attribute { result = AXUIElementSetAttributeValue(app, mode, kCFBooleanTrue) }
+        Trace.correction.info("web fields pid=\(pid) \(mode as String, privacy: .public) result=\(result.rawValue)")
+        // The shell may report an error even though it switched modes; only no answer at all
+        // leaves it unknown. Chrome asked 0.1 s after its start kept its fields hidden for good.
+        guard result != .cannotComplete else { return false }
         preparedLock.lock(); prepared[pid] = mode; preparedLock.unlock()
+        return true
     }
 
     /// Dia (and other shells) accept AXManualAccessibility but never report it back: reading it

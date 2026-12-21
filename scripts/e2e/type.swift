@@ -14,7 +14,7 @@ func layout(_ id: String) -> TISInputSource? {
 func select(_ id: String) { if let source = layout(id) { print("select", id, TISSelectInputSource(source)) } }
 func wait(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 
-let codes: [Character: CGKeyCode] = ["a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
+let codes: [Character: CGKeyCode] = [";": 41, "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
     "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49, "\t": 48, "\n": 36]
 func type(_ text: String) {
     for character in text {
@@ -75,19 +75,24 @@ var failed = false
 func fields() -> [String] {
     title().dropFirst("text:".count).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
 }
-func check(_ name: String, field index: Int, open: String, expected: String = meant) {
+func check(_ name: String, field index: Int, open: String, keys: String = keys, on layout: String = "ABC", expected: String = meant) {
     type(open); wait(0.7)
-    select("com.apple.keylayout.ABC"); wait(0.7)
+    select("com.apple.keylayout." + layout); wait(0.7)
     type(keys); wait(1.5)
+    let current = TISCopyCurrentKeyboardInputSource().flatMap { TISGetInputSourceProperty($0.takeRetainedValue(), kTISPropertyInputSourceID) }
+        .map { Unmanaged<CFString>.fromOpaque($0).takeUnretainedValue() as String } ?? "-"
     let all = fields(), text = all.count > index ? all[index] : "?"
-    let passed = text.hasSuffix(expected)
+    let passed = text.hasSuffix(expected) && (layout == "ABC" || current == "com.apple.keylayout.Russian")
     failed = failed || !passed
-    print(passed ? "PASS" : "FAIL", name, "|", keys, "->", text, passed ? "" : "(expected \(expected)) \(all)")
+    print(passed ? "PASS" : "FAIL", name, "|", keys, "->", text, passed ? "" : "(expected \(expected)) \(all)", "layout", current)
 }
 check("plain field", field: 0, open: "")
 check("search that highlights a suggestion", field: 1, open: "\t")
 check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
 check("message", field: 3, open: "\t")
 check("message, next paragraph", field: 3, open: "\n", expected: meant + " " + meant)
+// The same keys on the Ukrainian layout: привет is прівет there, ты где is ти где.
+check("Russian on the Ukrainian layout", field: 3, open: "\n", on: "Ukrainian")
+check("Russian on the Ukrainian layout, words of both languages", field: 3, open: "\n", keys: "ns e;t ljvf ", on: "Ukrainian", expected: "ты уже дома ")
 launch.terminate()
 exit(failed ? 1 : 0)

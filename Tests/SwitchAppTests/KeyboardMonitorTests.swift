@@ -259,4 +259,38 @@ final class KeyboardMonitorTests: XCTestCase {
         XCTAssertEqual(harness.delivered, harness.expected)
         XCTAssertFalse(harness.monitor.faulted)
     }
+
+    /// What stands before each finished word, as the monitor tells it.
+    private func runs(_ codes: [UInt16], event: ((Harness, KeyboardMonitor.Token) -> Void)? = nil) throws -> [String] {
+        let events = try codes.flatMap { [try key($0), try key($0, down: false)] }
+        let harness = Harness(events: events, abc: try abc())
+        var found: [String] = []
+        harness.monitor.onToken = { [weak harness] token in
+            found.append(token.run + "|" + token.text + (token.runMoved ? "|moved" : ""))
+            if let harness { event?(harness, token) }
+        }
+        harness.sendWhileMainIsBlocked(events)
+        wait(for: [harness.finished], timeout: 2)
+        // The last keys are delivered before main has seen them.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        return found
+    }
+
+    func testAWordComesWithTheWordsTypedRightBeforeIt() throws {
+        // a b c d are the keys 0, 11, 8, 2; Space 49, Backspace 51, Return 36, Left 123.
+        XCTAssertEqual(try runs([0, 49, 11, 49, 49, 8, 49]), ["|a", "a |b", "a b  |c"])
+        // The Space after b is erased and the word goes on: only a is before it.
+        XCTAssertEqual(try runs([0, 49, 11, 49, 51, 8, 49, 2, 49]), ["|a", "a |b", "a |bc", "a bc |d"])
+        // Everything typed is erased, then more of what was typed before.
+        XCTAssertEqual(try runs([0, 49, 11, 51, 51, 49, 8, 49]), ["|a", "a |c"])
+        for key in [UInt16(36), 123] { XCTAssertEqual(try runs([0, 49, key, 11, 49]), ["|a", "|b"]) }
+        XCTAssertEqual(try runs([0, 49, 11, 49], event: { harness, _ in harness.monitor.focusChanged() }), ["|a", "a |b|moved"])
+    }
+
+    func testASpellingFixStaysInTheTextBeforeTheNextWord() throws {
+        XCTAssertEqual(try runs([0, 49, 11, 49, 8, 49], event: { harness, token in
+            if token.text == "b" { harness.monitor.reset(replacing: "b", with: "bd") }
+        }), ["|a", "a |b", "a bd |c"])
+        XCTAssertEqual(try runs([0, 49, 11, 49], event: { harness, _ in harness.monitor.reset() }), ["|a", "|b"])
+    }
 }

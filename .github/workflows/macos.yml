@@ -32,7 +32,7 @@ jobs:
           sudo killall tccd || true
           cat > "$RUNNER_TEMP/layouts.swift" <<'S'
           import Carbon
-          for id in ["com.apple.keylayout.ABC", "com.apple.keylayout.Russian"] {
+          for id in ["com.apple.keylayout.ABC", "com.apple.keylayout.Russian", "com.apple.keylayout.Ukrainian"] {
               let list = TISCreateInputSourceList([kTISPropertyInputSourceID as String: id] as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource]
               print(id, list?.first.map { TISEnableInputSource($0) } as Any)
           }

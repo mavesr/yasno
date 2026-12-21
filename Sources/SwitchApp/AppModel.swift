@@ -65,6 +65,8 @@ final class AppModel: ObservableObject {
     private var shuttingDown = false
     var onStateChange: (() -> Void)?
 
+    struct Lead { var typed = "", read = "" }
+
     struct Receipt {
         let editor: AccessibleEditor
         let original: String
@@ -75,6 +77,8 @@ final class AppModel: ObservableObject {
         let layoutID: String
         let cycle: LayoutCycle?
         var live = false
+        /// The words before the last one that the same edit read in the other layout.
+        var lead = Lead()
         var physicalKeys: [KeyboardLayout.KeyStroke]? = nil
         /// Made with keystrokes in a field without readable text: what followed the word, and
         /// the input revision right after the edit (range and caret mean nothing there).
@@ -310,11 +314,8 @@ final class AppModel: ObservableObject {
         focusObserver = nil
         observedPID = pid
         focusedElement = nil
-        accessibilityQueue.async {
-            AccessibleEditor.forgetField(); AccessibleEditor.prepareApplication(pid: pid)
-            // The focus it already had is not always announced again.
-            AccessibleEditor.rememberFocusedField(pid: pid)
-        }
+        accessibilityQueue.async { AccessibleEditor.forgetField() }
+        prepareWebFields(pid: pid)
         var observer: AXObserver?
         // The notification carries the new element; no AX request is made on main.
         let callback: AXObserverCallback = { _, element, notification, context in
@@ -345,6 +346,20 @@ final class AppModel: ObservableObject {
         Trace.switching.info("focus observer pid=\(pid) registered in \(Trace.milliseconds(since: started)) ms")
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         focusObserver = observer
+    }
+
+    /// An application that has just been started does not answer yet: it is asked until it does.
+    private func prepareWebFields(pid: pid_t, attempt: Int = 0) {
+        accessibilityQueue.async {
+            let answered = AccessibleEditor.prepareApplication(pid: pid)
+            // The focus it already had is not always announced again.
+            AccessibleEditor.rememberFocusedField(pid: pid)
+            guard !answered, attempt < 8 else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 * Double(attempt + 1)) { [weak self] in
+                guard let self, self.observedPID == pid else { return }
+                self.prepareWebFields(pid: pid, attempt: attempt + 1)
+            }
+        }
     }
 
     private func cancelTypingTask() {
@@ -395,17 +410,17 @@ final class AppModel: ObservableObject {
               previous.editor.pid == token.pid, previous.layoutID == token.sourceID,
               let origin = layouts.first(where: { $0.id == previous.sourceID }),
               let current = layouts.first(where: { $0.id == token.sourceID }) else { return }
-        let original: String
-        if token.text.hasPrefix(previous.replacement),
-           let tail = current.convert(String(token.text.dropFirst(previous.replacement.count)), to: origin) {
+        let original: String, text = previous.lead.read + token.text
+        if text.hasPrefix(previous.replacement),
+           let tail = current.convert(String(text.dropFirst(previous.replacement.count)), to: origin) {
             original = previous.original + tail
-        } else if previous.replacement.hasPrefix(token.text), previous.original.count == previous.replacement.count {
-            original = String(previous.original.prefix(token.text.count))
+        } else if previous.replacement.hasPrefix(text), previous.original.count == previous.replacement.count {
+            original = String(previous.original.prefix(text.count))
         } else { receipt = nil; return }
-        receipt = Receipt(editor: previous.editor, original: original, replacement: token.text,
-            range: CFRange(location: previous.range.location, length: token.text.utf16.count),
-            caret: CFRange(location: previous.range.location + token.text.utf16.count + token.suffix.utf16.count, length: 0),
-            sourceID: previous.sourceID, layoutID: previous.layoutID, cycle: nil, live: true)
+        receipt = Receipt(editor: previous.editor, original: original, replacement: text,
+            range: CFRange(location: previous.range.location, length: text.utf16.count),
+            caret: CFRange(location: previous.range.location + text.utf16.count + token.suffix.utf16.count, length: 0),
+            sourceID: previous.sourceID, layoutID: previous.layoutID, cycle: nil, live: true, lead: previous.lead)
     }
 
     private func process(_ token: KeyboardMonitor.Token, whileTyping: Bool = false, paused: Bool = false) {
@@ -457,7 +472,7 @@ final class AppModel: ObservableObject {
         return CorrectionRequest(text: token.text, source: source, layouts: layouts, ignored: ignored,
                                  preferredTargetID: preferred[bundle] ?? globalPreferred,
                                  correctSpelling: correctSpelling, whileTyping: whileTyping,
-                                 liveConverted: token.liveConverted, paused: paused)
+                                 liveConverted: token.liveConverted, paused: paused, run: token.run)
     }
 
     private func correct(_ token: KeyboardMonitor.Token, whileTyping: Bool, settled: Bool = false, paused: Bool = false) {
@@ -489,6 +504,12 @@ final class AppModel: ObservableObject {
                                                                                       "spelling": self.correctSpelling]))
                 return
             }
+            // The words just typed are right in the other Cyrillic layout too, and only there make
+            // sense together: nothing to edit, and no field to ask.
+            if !whileTyping, let sentence = self.detector.correction(request, context: token.run), !sentence.changesText {
+                self.followSentence(to: sentence.target, after: token)
+                return
+            }
             let deadline = gateStart + AccessibleEditor.operationTimeout
             /// Out of time before an AX stage: the word stays as typed, input is released.
             func outOfTime(_ stage: String) -> Bool {
@@ -506,6 +527,8 @@ final class AppModel: ObservableObject {
                 if self.monitor.revision == token.revision {
                     Diagnostics.noteFocusLookup("no_field", pid: token.pid, extra: Self.diagnostic(token, live: whileTyping))
                 }
+                // The mode that shows web fields may be off again. Once a word: not while typing.
+                if !whileTyping { DispatchQueue.main.async { self.prepareWebFields(pid: token.pid, attempt: 8) } }
                 return
             }
             if let field = editor.fieldBehind(token, deadline: deadline) { editor = field }
@@ -594,26 +617,47 @@ final class AppModel: ObservableObject {
                     return
                 }
             }
-            guard let suggestion = self.detector.correction(request, context: context) else {
+            guard var suggestion = self.detector.correction(request, context: context) else {
                 Diagnostics.note("no_suggestion", Self.diagnostic(token, live: whileTyping, [
                     "reason": "no correction in context", "context_tail": String(context.suffix(40))]))
                 return
             }
-            let range = CFRange(location: suffixRange.location, length: token.text.utf16.count)
-            let result = editor.replace(range: range, expected: token.text, replacement: suggestion.replacement,
+            guard suggestion.changesText else { self.followSentence(to: suggestion.target, after: token); return }
+            // The earlier words are read back like the word itself; the first one must be whole.
+            let leadLength = suggestion.lead.utf16.count
+            if leadLength > 0, suffixRange.location > leadLength,
+               editor.text(in: CFRange(location: suffixRange.location - leadLength - 1, length: 1)).map(TextSafety.hasLeftBoundary) != true {
+                suggestion.dropLead()
+            }
+            let typed = suggestion.lead + token.text, replacement = suggestion.leadReplacement + suggestion.replacement
+            let range = CFRange(location: suffixRange.location - suggestion.lead.utf16.count, length: typed.utf16.count)
+            let result = editor.replace(range: range, expected: typed, replacement: replacement,
                                         caret: caret, stillValid: { self.monitor.noInputSince(token.revision) && !IsSecureEventInputEnabled() },
                                         commit: { self.monitor.commitGate(revision: token.revision, focusVerified: true) }, deadline: deadline, receiver: receiver())
             let panel = inPanel()
             Trace.correction.info("edit pid=\(token.pid) live=\(whileTyping) result=\(String(describing: result), privacy: .public) total=\(Trace.milliseconds(since: lookupStart)) ms")
             let edit = Self.diagnostic(token, live: whileTyping, [
-                "result": String(describing: result), "replacement": suggestion.replacement, "target": suggestion.target.id,
-                "panel": panel, "suggestions": editor.showsSuggestions, "total_ms": Trace.milliseconds(since: lookupStart)])
+                "result": String(describing: result), "replacement": replacement, "target": suggestion.target.id,
+                "lead": suggestion.lead, "panel": panel, "suggestions": editor.showsSuggestions, "total_ms": Trace.milliseconds(since: lookupStart)])
             if case .success = result { Diagnostics.note("edit", edit) }
             else { Diagnostics.noteField("edit", element: editor.element, pid: token.pid, extra: edit) }
             DispatchQueue.main.async {
-                self.handle(result, editor: editor, range: range, caret: caret, original: token.text,
-                            replacement: suggestion.replacement, sourceID: source.id, target: suggestion.target, live: whileTyping, panel: panel)
+                self.handle(result, editor: editor, range: range, caret: caret, original: typed,
+                            replacement: replacement, sourceID: source.id, target: suggestion.target, live: whileTyping,
+                            lead: Lead(typed: suggestion.lead, read: suggestion.leadReplacement), panel: panel)
             }
+        }
+    }
+
+    /// Worker, inside the gate: the text stays, the layout follows the language of the sentence.
+    private func followSentence(to target: KeyboardLayout, after token: KeyboardMonitor.Token) {
+        DispatchQueue.main.async {
+            guard self.monitor.noInputSince(token.revision),
+                  AccessibleEditor.typingApplication()?.processIdentifier == token.pid else { return }
+            let selected = self.selectLayout(target)
+            Trace.correction.info("layout follows the sentence pid=\(token.pid) selected=\(selected)")
+            Diagnostics.note("layout_only", Self.diagnostic(token, live: false, ["target": target.id, "selected": selected]))
+            if selected { self.detail = "Раскладка: \(target.name), по языку фразы." }
         }
     }
 
@@ -621,10 +665,14 @@ final class AppModel: ObservableObject {
     /// only what this token typed and keeps the text before it unread and untouched.
     private func correctByKeystrokes(_ token: KeyboardMonitor.Token, request: CorrectionRequest, source: KeyboardLayout,
                                      editor: AccessibleEditor, whileTyping: Bool) {
-        guard let suggestion = detector.correction(request, context: "") else {
+        guard var suggestion = detector.correction(request, context: token.runMoved ? "" : token.run) else {
             Diagnostics.note("no_suggestion", Self.diagnostic(token, live: whileTyping, ["reason": "no correction", "edit": "keystrokes"]))
             return
         }
+        guard suggestion.changesText else { followSentence(to: suggestion.target, after: token); return }
+        // A word is erased by count, and so are those before it: only what was typed here.
+        if token.runMoved { suggestion.dropLead() }
+        let typed = suggestion.lead + token.text, replacement = suggestion.leadReplacement + suggestion.replacement
         guard let edit = Self.keystrokeEdit(for: token, suggestion: suggestion, source: source,
                                             blind: editor.standsForField),
               monitor.revision == token.revision, !IsSecureEventInputEnabled(),
@@ -634,16 +682,17 @@ final class AppModel: ObservableObject {
                 "replacement": suggestion.replacement, "target": suggestion.target.id]))
             return
         }
-        let typed = editor.pressesKeys ? typeOnRemoteScreen(edit, in: suggestion.target) : KeyboardMonitor.typeKeystrokes(edit)
-        let result: AccessibleEditor.EditResult = typed ? .success : .failed
+        let sent = editor.pressesKeys ? typeOnRemoteScreen(edit, in: suggestion.target) : KeyboardMonitor.typeKeystrokes(edit)
+        let result: AccessibleEditor.EditResult = sent ? .success : .failed
         Diagnostics.note("edit", Self.diagnostic(token, live: whileTyping, [
-            "result": String(describing: result), "edit": "keystrokes", "replacement": suggestion.replacement,
+            "result": String(describing: result), "edit": "keystrokes", "replacement": replacement, "lead": suggestion.lead,
             "target": suggestion.target.id, "remote_screen": editor.showsRemoteScreen,
             "terminal": AccessibleEditor.isTerminal(pid: editor.pid)]))
         DispatchQueue.main.async {
-            self.handle(result, editor: editor, range: CFRange(), caret: CFRange(), original: token.text,
-                        replacement: suggestion.replacement, sourceID: source.id, target: suggestion.target,
-                        live: whileTyping, keystrokeSuffix: token.suffix)
+            self.handle(result, editor: editor, range: CFRange(), caret: CFRange(), original: typed,
+                        replacement: replacement, sourceID: source.id, target: suggestion.target,
+                        live: whileTyping, lead: Lead(typed: suggestion.lead, read: suggestion.leadReplacement),
+                        keystrokeSuffix: token.suffix)
         }
     }
 
@@ -678,12 +727,13 @@ final class AppModel: ObservableObject {
                               blind: Bool) -> KeystrokeEdit? {
         // Erasing by count needs every key of the word in this field: not after a focus change.
         guard !token.focusMoved, suggestion.target.id != source.id, !(blind && token.text.count == 1) else { return nil }
-        return KeystrokeEdit(typed: token.text, replacement: suggestion.replacement, suffix: token.suffix)
+        return KeystrokeEdit(typed: suggestion.lead + token.text, replacement: suggestion.leadReplacement + suggestion.replacement,
+                             suffix: token.suffix)
     }
 
     private func handle(_ result: AccessibleEditor.EditResult, editor: AccessibleEditor, range: CFRange,
                         caret: CFRange, original: String, replacement: String, sourceID: String, target: KeyboardLayout,
-                        cycle: LayoutCycle? = nil, live: Bool = false,
+                        cycle: LayoutCycle? = nil, live: Bool = false, lead: Lead = Lead(),
                         physicalKeys: [KeyboardLayout.KeyStroke]? = nil, keystrokeSuffix: String? = nil,
                         panel: Bool = false) {
         switch result {
@@ -695,13 +745,14 @@ final class AppModel: ObservableObject {
             // The word just typed is gone from the field: a later Shift or Backspace must
             // not act on it. A layout change resets too; a spelling fix keeps the layout.
             // Before the receipt, which records the revision a keystroke undo counts from.
-            if !live || panel { monitor.reset() }
+            if target.id == sourceID, cycle == nil, !live, !panel { monitor.reset(replacing: original, with: replacement) }
+            else if !live || panel { monitor.reset() }
             corrections += 1
             receipt = Receipt(editor: editor, original: original, replacement: replacement,
                               range: CFRange(location: range.location, length: replacement.utf16.count),
                               caret: CFRange(location: ReplacementTransaction.caretLocation(after: range, replacement: replacement,
                                                                                             caret: caret), length: 0), sourceID: sourceID,
-                              layoutID: target.id, cycle: cycle, live: live, physicalKeys: physicalKeys,
+                              layoutID: target.id, cycle: cycle, live: live, lead: lead, physicalKeys: physicalKeys,
                               keystrokes: keystrokeSuffix.map { ($0, monitor.revision) })
             // The transaction confirmed focus just before returning. Repeating the full AX
             // focus lookup here would hold queued input on main for no extra safety.
@@ -713,7 +764,8 @@ final class AppModel: ObservableObject {
                     detail = "Текст исправлен, но раскладку переключить не удалось."; return
                 }
                 if live {
-                    monitor.resumeAfterLiveCorrection(text: replacement, sourceID: target.id, pid: editor.pid)
+                    // Only the last word is still being typed.
+                    monitor.resumeAfterLiveCorrection(text: String(replacement.dropFirst(lead.read.count)), sourceID: target.id, pid: editor.pid)
                 }
             }
             // Selecting the layout restarts the input revision; a later Shift counts from here.
@@ -745,7 +797,8 @@ final class AppModel: ObservableObject {
             return editor.pressesKeys ? typeOnRemoteScreen(edit, in: layout) : KeyboardMonitor.typeKeystrokes(edit)
         }
         if let receipt, let keystrokes = receipt.keystrokes, CFEqual(receipt.editor.element, editor.element),
-           expectedToken.map({ $0.pid == editor.pid && [receipt.original, receipt.replacement].contains($0.text) })
+           expectedToken.map({ $0.pid == editor.pid && ($0.text == receipt.original.dropFirst(receipt.lead.typed.count)
+                                                        || $0.text == receipt.replacement.dropFirst(receipt.lead.read.count)) })
                ?? (revision == keystrokes.revision &+ 1) {
             let suffix = expectedToken?.suffix ?? keystrokes.suffix
             guard let origin = layouts.first(where: { $0.id == receipt.sourceID }) else { return true }
@@ -770,7 +823,7 @@ final class AppModel: ObservableObject {
                     cycle: LayoutCycle(layoutIDs: compatible.map(\.id)), keystrokes: (suffix, self.monitor.revision))
                 _ = self.selectManually(origin, bundleID: bundleID)
                 if receipt.live, suffix.isEmpty {
-                    self.monitor.resumeAfterLiveCorrection(text: receipt.original, sourceID: origin.id, pid: editor.pid)
+                    self.monitor.resumeAfterLiveCorrection(text: String(receipt.original.dropFirst(receipt.lead.typed.count)), sourceID: origin.id, pid: editor.pid)
                 }
                 self.receipt?.keystrokes?.revision = self.monitor.revision
                 self.detail = "Замена отменена."
@@ -906,7 +959,7 @@ final class AppModel: ObservableObject {
                             cycle: LayoutCycle(layoutIDs: compatible.map(\.id)))
                         _ = self.selectManually(origin, bundleID: app.bundleIdentifier)
                         if receipt.live, expectedToken?.suffix.isEmpty == true {
-                            self.monitor.resumeAfterLiveCorrection(text: receipt.original, sourceID: origin.id, pid: editor.pid)
+                            self.monitor.resumeAfterLiveCorrection(text: String(receipt.original.dropFirst(receipt.lead.typed.count)), sourceID: origin.id, pid: editor.pid)
                         }
                         self.detail = "Замена отменена."
                     }

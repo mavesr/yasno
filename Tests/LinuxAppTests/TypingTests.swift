@@ -216,6 +216,37 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(rig.desktop.field, "привет мир ")
     }
 
+    /// gnome-shell answers on the thread that draws the frames: one question for a word.
+    func testAWordAsksTheDesktopOnce() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        let before = rig.desktop.questions
+        rig.type("hello there ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "hello there ")
+        XCTAssertEqual(rig.desktop.questions - before, 2)
+    }
+
+    /// A password entry that opened since the last refresh is known before its first key is taken.
+    func testPasswordEntryIsNoticedAtItsFirstKey() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.password = true
+        rig.type("ghbdtn ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ghbdtn ")
+        XCTAssertEqual(rig.engine.monitor.token, "")
+        XCTAssertTrue(rig.engine.secureInput)
+        // No answer from the desktop does not unlock it.
+        rig.desktop.answers = false
+        rig.engine.queue.sync { rig.engine.refresh() }
+        XCTAssertTrue(rig.engine.secureInput)
+        rig.desktop.answers = true; rig.desktop.password = false; rig.desktop.clear()
+        rig.type("ghbdtn ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "привет ")
+    }
+
     func testPausedEngineForwardsEverything() {
         let rig = TypingRig()
         var random = SystemRandomNumberGenerator()

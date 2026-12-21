@@ -90,6 +90,22 @@ final class SystemLexiconTests: XCTestCase {
         }
     }
 
+    #if !canImport(AppKit)
+    /// Linux looks for the words one edit away itself: Hunspell's suggestions take 70–200 ms.
+    func testOneEditWordsComeFromTheDictionary() throws {
+        let lexicon = SystemLexicon.shared
+        try XCTSkipIf(lexicon.knows("тест", language: .ukrainian) == nil, "no Ukrainian dictionary here")
+        for (typed, word) in [("теромінологію", "термінологію"), ("термнологію", "термінологію"), ("термінолоігю", "термінологію")] {
+            XCTAssertEqual(lexicon.oneEditGuesses(typed, language: .ukrainian), [word], typed)
+        }
+        // Two words are as good as ten: the callers want the only one.
+        XCTAssertEqual(lexicon.oneEditGuesses("термінологі", language: .ukrainian).count, 2)
+        // Names typed in lowercase are not slips, and nothing is close to noise.
+        XCTAssertEqual(lexicon.oneEditGuesses("сергій", language: .ukrainian), [])
+        XCTAssertEqual(lexicon.oneEditGuesses("ккккгггг", language: .ukrainian), [])
+    }
+    #endif
+
     func testShortTechWordsConvertFromThreeKeys() throws {
         let abc = try layout("ABC"), ru = try layout("Russian"), uk = try layout("Ukrainian")
         XCTAssertEqual(detector.suggest("шщы", source: ru, layouts: [abc, ru, uk])?.replacement, "ios")

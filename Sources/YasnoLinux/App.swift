@@ -16,6 +16,7 @@ public final class App {
     let diagnostics = DiagnosticService()
     private var lastReport: InputDevices.Report?
     private var timer: DispatchSourceTimer?
+    private var ticks = 0
     private var stalls: [TimeInterval] = []
     private var accessOK = false
     private var lastPosted: String?
@@ -85,22 +86,27 @@ public final class App {
         devices?.start()
         let timer = DispatchSource.makeTimerSource(queue: engine.queue)
         timer.schedule(deadline: .now() + 1, repeating: .milliseconds(700), leeway: .milliseconds(100))
-        timer.setEventHandler { [weak self] in self?.refresh() }
+        timer.setEventHandler { [weak self] in self?.tick() }
         timer.resume()
         self.timer = timer
         updater.schedule()
         post()
     }
 
+    /// Engine queue, every 0.7 s. What the refresh follows changes with a key or a click, and the
+    /// first key of a word asks the desktop anyway: with the user away it is asked every 6 s.
+    private func tick() {
+        ticks += 1
+        let slow = ticks % 8 == 0
+        guard slow || ProcessInfo.processInfo.systemUptime - hub.lastActivity < 5 else { return }
+        refresh(layoutList: slow)
+    }
+
     /// Engine queue. Follows the desktop: which layouts it has, which one is on, which
     /// application has the keys and whether a password is being typed.
-    private func refresh() {
+    private func refresh(layoutList: Bool = true) {
         if engine.backend == nil { engine.backend = Backends.detect() }
-        engine.reloadLayouts()
-        engine.sourceChanged()
-        engine.refreshApp()
-        engine.secureInput = engine.backend?.secure() ?? false
-        Diagnostics.setSecure(engine.secureInput)
+        engine.refresh(layoutList: layoutList)
         if Diagnostics.active, let report = devices?.report, report != lastReport {
             lastReport = report
             Diagnostics.note("devices", Self.describe(report))

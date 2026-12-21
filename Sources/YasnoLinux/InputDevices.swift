@@ -39,6 +39,12 @@ public final class InputDevices {
     private var wake: [Int32] = [-1, -1]
     private var stopped = false
     private var lastScan: TimeInterval = 0
+    /// When a device node last appeared, went or changed: the ones around it (a remapper's output,
+    /// a grab that follows it) settle within seconds, so scans are frequent for a while.
+    private var lastChange: TimeInterval = 0
+    private var changed = true
+    private var grabsChanged = false
+    private var watch: Int32 = -1
     public private(set) var keyboardCount = 0
     private var reportValue = Report()
     private var selfPath = ""
@@ -76,8 +82,8 @@ public final class InputDevices {
 
     /// Grab while correcting is on; let go while paused, so the keyboard then goes straight to the desktop.
     public func setGrab(_ on: Bool) {
-        lock.lock(); wantGrab = on; lock.unlock()
-        poke()
+        lock.lock(); let same = wantGrab == on; wantGrab = on; lock.unlock()
+        if !same { poke() }
     }
 
     public func stop() {
@@ -106,6 +112,9 @@ public final class InputDevices {
             let keyboard = kind & Int32(YL_KIND_KEYBOARD) != 0
             let pointer = kind & Int32(YL_KIND_POINTER) != 0
             guard !isSelf, keyboard || pointer else { _ = yl_close(fd); continue }
+            // A mouse reports its motion up to a thousand times a second, and only clicks and the
+            // wheel matter here. A keyboard with a pointer keeps it: grabbed, it passes through Ясно.
+            if !keyboard { _ = yl_mask_motion(fd) }
             var name = [CChar](repeating: 0, count: 256)
             _ = yl_device_name(fd, &name, 256)
             devices[path] = Device(fd: fd, path: path, kind: kind, grabbed: false, name: String(cString: name),
@@ -116,15 +125,28 @@ public final class InputDevices {
             var buffer = [CChar](repeating: 0, count: 128)
             if yl_uinput_event_path(sink.fd, &buffer, 128) == 0 { selfPath = String(cString: buffer) }
         }
-        let captured = devices.values.contains { $0.virtual && $0.kind & Int32(YL_KIND_KEYBOARD) != 0 } && selfCaptured()
+        var captured: Bool? = false
+        if devices.values.contains(where: { $0.virtual && $0.kind & Int32(YL_KIND_KEYBOARD) != 0 }) {
+            // The probe takes Ясно's keyboard for an instant, and a key typed then would be lost.
+            captured = hub.whileQuiet { selfCaptured() }
+            if captured == nil { lastChange = ProcessInfo.processInfo.systemUptime } // Asked again soon.
+        }
         let keyboards = devices.values.filter { $0.kind & Int32(YL_KIND_KEYBOARD) != 0 }
         lock.lock()
         reportValue.unreadable = unreadable.sorted()
-        reportValue.selfCaptured = captured
-        reportValue.grabbed = keyboards.filter(\.grabbed).map(\.name).sorted()
-        reportValue.busy = keyboards.filter(\.busy).map(\.name).sorted()
+        if let captured { reportValue.selfCaptured = captured }
         reportValue.looped = !loopedPaths.isEmpty
         reportValue.remappers = (remappers + keyboards.filter(\.virtual).map(\.name)).sorted()
+        lock.unlock()
+        grabsChanged = true
+    }
+
+    private func reportGrabs() {
+        grabsChanged = false
+        let keyboards = devices.values.filter { $0.kind & Int32(YL_KIND_KEYBOARD) != 0 }
+        lock.lock()
+        reportValue.grabbed = keyboards.filter(\.grabbed).map(\.name).sorted()
+        reportValue.busy = keyboards.filter(\.busy).map(\.name).sorted()
         lock.unlock()
     }
 
@@ -174,10 +196,12 @@ public final class InputDevices {
                     if !device.busy { trace("grab failed (\(result)): \(device.name)") }
                     device.busy = result == -yl_errno_busy()
                     devices[path] = device
+                    grabsChanged = true
                     continue
                 }
                 trace("grabbed: \(device.name)")
                 device.grabbed = true; device.busy = false
+                grabsChanged = true
             } else if !allowed && device.grabbed {
                 release(&device)
             }
@@ -192,6 +216,7 @@ public final class InputDevices {
         _ = yl_grab(device.fd, 0)
         trace("released: \(device.name)")
         device.grabbed = false
+        grabsChanged = true
     }
 
     /// More key presses in a second than anyone types: the keys are going round between Ясно
@@ -210,30 +235,59 @@ public final class InputDevices {
         devices[path] = device
     }
 
+    /// The kernel dropped events of a device that were not read in time. Keys released meanwhile
+    /// are released now; otherwise they would stay down, repeating.
+    private func releaseMissed() {
+        var down = [UInt8](repeating: 0, count: Int(YL_KEYS))
+        for device in devices.values where device.grabbed { _ = yl_key_state(device.fd, &down) }
+        let now = ProcessInfo.processInfo.systemUptime
+        for code in hub.pressedKeys where Int(code) < down.count && down[Int(code)] == 0 {
+            hub.handle(InputEvent(source: .keyboard, type: 1, code: code, value: 0, time: now))
+        }
+    }
+
+    /// How long the thread may sleep without an event, in milliseconds.
+    private func timeout(_ now: TimeInterval) -> Int32 {
+        // Held keys are let go by this thread if the engine stalls.
+        if hub.hasPendingInput { return 100 }
+        lock.lock(); let want = wantGrab; lock.unlock()
+        let waiting = want && devices.values.contains { !$0.grabbed && $0.kind & Int32(YL_KIND_KEYBOARD) != 0 }
+        return Int32(max(50, min(waiting ? 3 : 30, lastScan + scanInterval(now) - now) * 1000))
+    }
+
+    private func scanInterval(_ now: TimeInterval) -> TimeInterval {
+        if changed { return 0.3 }
+        return watch < 0 || now - lastChange < 15 ? 2 : 30
+    }
+
     private func run() {
+        watch = yl_watch_devices()
+        lastChange = ProcessInfo.processInfo.systemUptime
         var events = [yl_event](repeating: yl_event(), count: 64)
         while true {
             lock.lock(); let halt = stopped; lock.unlock()
             if halt { break }
             let now = ProcessInfo.processInfo.systemUptime
-            if now - lastScan > 2 { scan(); lastScan = now }
+            if now - lastScan >= scanInterval(now) { changed = false; scan(); lastScan = now }
             updateGrabs()
+            if grabsChanged { reportGrabs() }
             let list = Array(devices.values)
-            var fds = list.map(\.fd) + [sink.fd]
-            if wake[0] >= 0 { fds.append(wake[0]) }
+            // poll ignores a descriptor of -1.
+            let fds = list.map(\.fd) + [sink.fd, wake[0], watch]
             var ready = [Int32](repeating: 0, count: fds.count)
-            _ = yl_poll(fds, Int32(fds.count), 100, &ready)
+            _ = yl_poll(fds, Int32(fds.count), timeout(now), &ready)
             hub.tick()
             for (index, device) in list.enumerated() where ready[index] != 0 {
                 let count = Int(yl_read_events(device.fd, &events, 64))
                 if count < 0 {
                     // Unplugged: its keys that are down on the virtual keyboard are let go too.
                     if device.grabbed { hub.releaseAll(); hub.releaseDelivered() }
-                    _ = yl_close(device.fd); devices.removeValue(forKey: device.path); continue
+                    _ = yl_close(device.fd); devices.removeValue(forKey: device.path); grabsChanged = true; continue
                 }
                 let keyboard = device.kind & Int32(YL_KIND_KEYBOARD) != 0
                 var pointerMoved = false
                 for event in events.prefix(count) {
+                    if event.type == 0, event.code == 3, keyboard, device.grabbed { releaseMissed(); continue } // SYN_DROPPED
                     if keyboard && device.grabbed && event.type == 1 && !KeyCodes.isPointerButton(event.code) {
                         if device.virtual && event.value == 1 { checkLoop(device.path); if devices[device.path]?.grabbed != true { continue } }
                         hub.handle(InputEvent(source: .keyboard, type: 1, code: event.code, value: event.value, time: event.time))
@@ -261,8 +315,10 @@ public final class InputDevices {
                     }
                 }
             }
-            if wake[0] >= 0, ready.last != 0 { var buffer = [UInt8](repeating: 0, count: 64); _ = read(wake[0], &buffer, 64) }
+            if ready[list.count + 1] != 0 { yl_drain(wake[0]) }
+            if ready[list.count + 2] != 0 { yl_drain(watch); changed = true; lastChange = ProcessInfo.processInfo.systemUptime }
         }
+        if watch >= 0 { _ = yl_close(watch) }
         hub.releaseAll()
         for device in devices.values { if device.grabbed { _ = yl_grab(device.fd, 0) }; _ = yl_close(device.fd) }
         devices = [:]

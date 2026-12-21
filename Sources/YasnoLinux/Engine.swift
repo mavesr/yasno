@@ -61,8 +61,10 @@ public final class Engine {
     /// The application that has the keys, cached by refresh() and at each word start.
     private(set) var activeApp: (id: String, name: String)?
     public var monitoringAllowed: () -> Bool = { true }
-    public var secureInput = false
+    public private(set) var secureInput = false
     private var allowed = false
+    /// The layout as the desktop reported it when the word being typed began.
+    private var wordStartSource = ""
 
     public init(hub: InputHub, typist: Typist, settings: Settings, backend: LayoutBackend?,
                 queue: DispatchQueue = DispatchQueue(label: "yasno.engine", qos: .userInteractive)) {
@@ -72,11 +74,14 @@ public final class Engine {
         monitor.onProgress = { [weak self] in self?.progress($0) }
         monitor.onManual = { [weak self] in self?.manual(after: $0) }
         monitor.onCancelAnalysis = { [weak self] in self?.cancelTypingTask() }
-        monitor.currentSourceID = { [weak self] in self?.currentID() ?? "" }
+        monitor.currentSourceID = { [weak self] in self?.wordStartSource ?? "" }
         monitor.currentApp = { [weak self] in self?.activeApp?.id ?? "" }
         monitor.onWordStart = { [weak self] in
-            guard let self else { return }
-            _ = self.lookupApp()
+            guard let self, let state = self.backend?.state() else { return }
+            self.wordStartSource = self.id(at: state.index)
+            self.noteApp(state.app)
+            // A password entry opened since the last refresh is known before its first key.
+            self.setSecure(state.secure)
             self.apply(allowed: self.allowed)
         }
         monitor.secureInput = { [weak self] in self?.secureInput ?? false }
@@ -156,8 +161,10 @@ public final class Engine {
         return specs[index].id
     }
 
-    func currentID() -> String {
-        guard let index = backend?.currentIndex(), index >= 0, index < specs.count else { return "" }
+    func currentID() -> String { id(at: backend?.currentIndex()) }
+
+    private func id(at index: Int?) -> String {
+        guard let index, index >= 0, index < specs.count else { return "" }
         return specs[index].id
     }
 
@@ -172,21 +179,40 @@ public final class Engine {
         return true
     }
 
-    func lookupApp() -> String {
-        if let app = backend?.focusedApplication() {
-            if app.id != activeApp?.id {
-                Diagnostics.note("app", ["app": app.id, "name": app.name, "previous": activeApp?.id ?? "",
-                                         "excluded": settings.isExcluded(app.id), "monitoring": monitor.enabled])
-            }
-            activeApp = app
+    private func noteApp(_ app: (id: String, name: String)?) {
+        guard let app else { return }
+        if app.id != activeApp?.id {
+            Diagnostics.note("app", ["app": app.id, "name": app.name, "previous": activeApp?.id ?? "",
+                                     "excluded": settings.isExcluded(app.id), "monitoring": monitor.enabled])
         }
-        return activeApp?.id ?? ""
+        activeApp = app
+    }
+
+    /// Nil (the desktop did not answer) leaves it as it was: a locked screen stays one.
+    private func setSecure(_ secure: Bool?) {
+        guard let secure, secureInput != secure else { return }
+        secureInput = secure
+        Diagnostics.setSecure(secure)
+    }
+
+    /// Engine queue. Follows the desktop between words: the layout, the application that has the
+    /// keys and a password entry come in one answer. The list of layouts, which changes when the
+    /// user edits the system settings, is another question and is asked less often.
+    public func refresh(layoutList: Bool = true) {
+        var state = backend?.state()
+        if layoutList || layouts.count < 2 || (state?.index).map({ $0 >= specs.count }) == true, reloadLayouts() {
+            state = backend?.state()
+        }
+        sourceChanged(to: id(at: state?.index))
+        noteApp(state?.app)
+        setSecure(state?.secure)
     }
 
     /// Engine queue. A layout the user picked (not one Yasno selected) becomes the preferred
     /// Cyrillic layout for this application and in general, as on the Mac.
-    public func sourceChanged() {
-        let id = currentID()
+    public func sourceChanged() { sourceChanged(to: currentID()) }
+
+    private func sourceChanged(to id: String) {
         guard id != lastSource else { if id == automaticSource { automaticSource = nil }; return }
         let programmatic = id == automaticSource
         lastSource = id; automaticSource = nil
@@ -538,7 +564,7 @@ public final class Engine {
         hub.lock.lock(); hub.accepting = enabled; hub.lock.unlock()
     }
 
-    public func refreshApp() { _ = lookupApp() }
+    public func refreshApp() { noteApp(backend?.focusedApplication()) }
     public var currentAppID: String { activeApp?.id ?? "" }
     public var currentAppName: String { activeApp?.name ?? "" }
 }

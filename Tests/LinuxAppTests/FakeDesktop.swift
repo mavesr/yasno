@@ -54,6 +54,14 @@ final class FakeDesktop: KeySink, LayoutBackend {
     }
     func userSelects(_ index: Int) { lock.lock(); current = index; lock.unlock() }
     func focusedApplication() -> (id: String, name: String)? { (app, app) }
+    var password = false
+    /// False: gnome-shell is too busy to answer.
+    var answers = true
+    private(set) var questions = 0
+    func state() -> DesktopState {
+        questions += 1
+        return answers ? DesktopState(index: currentIndex(), app: (app, app), secure: password) : DesktopState()
+    }
 }
 
 /// Yasno wired to the fake desktop, with a user who types physical keys.

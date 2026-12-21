@@ -28,6 +28,14 @@ jobs:
       - uses: swift-actions/setup-swift@v2
         with:
           swift-version: "6.1"
+      - name: Input devices for DeviceTests (skipped if the runner has no uinput)
+        continue-on-error: true
+        run: |
+          sudo modprobe uinput || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe uinput; }
+          echo 'KERNEL=="event*", SUBSYSTEM=="input", MODE="0666"' | sudo tee /etc/udev/rules.d/99-yasno-test.rules
+          sudo udevadm control --reload
+          sudo chmod 666 /dev/uinput
+          ls -la /dev/uinput /dev/input
       - name: Test (Linux app, SwitchCore)
         run: swift test --filter "LinuxAppTests|SwitchCoreTests"
       - name: Release archive

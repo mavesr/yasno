@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/inotify.h>
 #include <dirent.h>
 
 #define BITS_PER_LONG (sizeof(long) * 8)
@@ -144,4 +145,38 @@ int yl_keys_down(int fd) {
     int count = 0;
     for (size_t i = 0; i < NBITS(KEY_MAX); i++) count += __builtin_popcountl(keys[i]);
     return count;
+}
+
+int yl_key_state(int fd, uint8_t *down) {
+    unsigned long keys[NBITS(KEY_MAX)] = {0};
+    if (ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) < 0) return -1;
+    for (int code = 0; code < YL_KEYS && code <= KEY_MAX; code++) if (TEST(code, keys)) down[code] = 1;
+    return 0;
+}
+
+static int mask(int fd, unsigned type, const unsigned long *codes, size_t size) {
+    struct input_mask mask = { .type = type, .codes_size = size, .codes_ptr = (uint64_t)(uintptr_t)codes };
+    return ioctl(fd, EVIOCSMASK, &mask);
+}
+
+int yl_mask_motion(int fd) {
+    unsigned long types[NBITS(EV_CNT)] = {0}, wheel[NBITS(REL_CNT)] = {0};
+    const int wheels[] = { REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES };
+    for (size_t i = 0; i < sizeof wheels / sizeof wheels[0]; i++) wheel[wheels[i] / BITS_PER_LONG] |= 1UL << (wheels[i] % BITS_PER_LONG);
+    types[0] = 1UL << EV_SYN | 1UL << EV_KEY | 1UL << EV_REL;
+    /* Type 0 stands for the event types themselves. */
+    if (mask(fd, 0, types, sizeof types) < 0) return -1;
+    return mask(fd, EV_REL, wheel, sizeof wheel);
+}
+
+int yl_watch_devices(void) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    if (inotify_add_watch(fd, "/dev/input", IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) < 0) { close(fd); return -1; }
+    return fd;
+}
+
+void yl_drain(int fd) {
+    char buffer[4096] __attribute__((aligned(8)));
+    while (read(fd, buffer, sizeof buffer) > 0) {}
 }

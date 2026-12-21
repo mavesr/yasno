@@ -26,15 +26,14 @@ func type(_ text: String) {
 }
 
 let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome")!
-let configuration = NSWorkspace.OpenConfiguration()
-configuration.createsNewApplicationInstance = true
-configuration.arguments = ["--user-data-dir=\(profile)", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
+// Its program directly: Launch Services on a fresh runner never reports the application as opened.
+let launch = Process()
+launch.executableURL = Bundle(url: chrome)!.executableURL
+launch.arguments = ["--user-data-dir=\(profile)", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
     "--disable-search-engine-choice-screen", "--app=file://\(page)"]
-var browser: NSRunningApplication?
-NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { app, error in
-    if let error { print("Chrome:", error) }
-    DispatchQueue.main.async { browser = app }
-}
+launch.standardError = FileHandle.nullDevice
+try launch.run()
+var browser: NSRunningApplication? { NSRunningApplication(processIdentifier: launch.processIdentifier) }
 var problem = AXError.success
 func title() -> String {
     guard let browser else { return "" }
@@ -60,7 +59,10 @@ for attempt in 0..<90 {
     }
     if ready, front == "com.google.Chrome" { break }
     if attempt % 10 == 9 {
-        print("waiting: Chrome", browser?.processIdentifier ?? -1, "launched", browser?.isFinishedLaunching ?? false, "window", title(), "error", problem.rawValue, "front", front)
+        let screen = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { $0[kCGWindowLayer as String] as? Int ?? 0 < 20 }.map { "\($0[kCGWindowOwnerName as String] ?? "?")" }
+        print("on screen", Set(screen))
+        print("waiting: Chrome", launch.isRunning, browser?.processIdentifier ?? -1, "launched", browser?.isFinishedLaunching ?? false, "window", title(), "error", problem.rawValue, "front", front)
     }
 }
 wait(3)
@@ -87,5 +89,5 @@ check("search that highlights a suggestion", field: 1, open: "\t")
 check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
 check("message", field: 3, open: "\t")
 check("message, next paragraph", field: 3, open: "\n", expected: meant + " " + meant)
-browser?.terminate(); wait(1); browser?.forceTerminate()
+launch.terminate()
 exit(failed ? 1 : 0)

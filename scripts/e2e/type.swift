@@ -28,26 +28,44 @@ func type(_ text: String) {
 let chrome = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome")!
 let configuration = NSWorkspace.OpenConfiguration()
 configuration.createsNewApplicationInstance = true
-configuration.arguments = ["--user-data-dir=\(profile)", "--no-first-run", "--no-default-browser-check", "--app=file://\(page)"]
+configuration.arguments = ["--user-data-dir=\(profile)", "--no-first-run", "--no-default-browser-check", "--use-mock-keychain",
+    "--disable-search-engine-choice-screen", "--app=file://\(page)"]
 var browser: NSRunningApplication?
 NSWorkspace.shared.openApplication(at: chrome, configuration: configuration) { app, error in
     if let error { print("Chrome:", error) }
     DispatchQueue.main.async { browser = app }
 }
+var problem = AXError.success
 func title() -> String {
     guard let browser else { return "" }
     let app = AXUIElementCreateApplication(browser.processIdentifier)
-    var window: CFTypeRef?, name: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success, let window,
-          AXUIElementCopyAttributeValue(unsafeBitCast(window, to: AXUIElement.self), kAXTitleAttribute as CFString, &name) == .success
-    else { return "" }
-    return name as? String ?? ""
+    var windows: CFTypeRef?
+    problem = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows)
+    let titles = (windows as? [AXUIElement] ?? []).map { window in
+        var name: CFTypeRef?
+        AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &name)
+        return name as? String ?? ""
+    }
+    return titles.first { $0.hasPrefix("text:") } ?? titles.first ?? ""
 }
+var front: String { NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-" }
 print("trusted", AXIsProcessTrusted())
-for _ in 0..<300 where !title().hasPrefix("text:") { wait(0.1) }
-browser?.activate(options: [])
+for attempt in 0..<90 {
+    wait(1)
+    let ready = title().hasPrefix("text:")
+    // Since macOS 14 activate() from a tool without a window can be ignored; the attribute is not.
+    if ready, front != "com.google.Chrome", let browser {
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(browser.processIdentifier), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        browser.activate(options: [])
+    }
+    if ready, front == "com.google.Chrome" { break }
+    if attempt % 10 == 9 {
+        print("waiting: Chrome", browser?.processIdentifier ?? -1, "launched", browser?.isFinishedLaunching ?? false, "window", title(), "error", problem.rawValue, "front", front)
+    }
+}
 wait(3)
-print("title", title(), "front", NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")
+print("title", title(), "front", front)
+guard title().hasPrefix("text:"), front == "com.google.Chrome" else { print("FAIL Chrome did not open the page"); exit(2) }
 
 let keys = "ghbdtn rfr ltkf ", meant = "привет как дела "
 var failed = false

@@ -2,8 +2,10 @@
 <!-- Fields as web applications draw them, for the end-to-end tests. The title shows what they hold.
      a: a plain field. q: a search box that highlights the first suggestion after every key: the
      browser then reports the focus on the suggestion. s: a search as in Slack, an editable
-     element that opens with a suggestion highlighted already. m: a message as in Slack, paragraphs
+     element that opens with a suggestion highlighted already and draws the rest of it in grey
+     after the text. m: a message as in Slack, paragraphs
      with a picture and a mention in them. -->
+<style>#s p { margin: 0 } #s p:last-child:after { content: var(--ghost-text, "") / ""; color: gray; pointer-events: none; white-space: pre; position: absolute }</style>
 <input id="a" autofocus>
 <input id="q" role="combobox" aria-expanded="true" aria-controls="ql" aria-autocomplete="list">
 <ul id="ql" role="listbox"></ul>
@@ -25,7 +27,7 @@ document.execCommand("defaultParagraphSeparator", false, "p");
 $("m").onfocus = () => { const r = document.createRange(); r.selectNodeContents($("m").lastElementChild); r.collapse(false); getSelection().removeAllRanges(); getSelection().addRange(r); };
 $("q").oninput = () => { show(); suggest($("q"), $("ql")); };
 $("open").onclick = () => {
-  $("dialog").innerHTML = `<div id="s" contenteditable="true" role="combobox" aria-expanded="true" aria-controls="sl" style="border:1px solid"></div><ul id="sl" role="listbox"></ul>`;
+  $("dialog").innerHTML = `<div id="s" contenteditable="true" role="combobox" aria-expanded="true" aria-controls="sl" style="border:1px solid; --ghost-text: ' ghost'"><p><br></p></div><ul id="sl" role="listbox"></ul>`;
   suggest($("s"), $("sl"));
   $("s").oninput = () => { show(); suggest($("s"), $("sl")); };
   $("s").focus();

@@ -93,6 +93,10 @@ impl Typing {
     pub fn word(&self) -> &str { &self.text }
     /// A word is being typed: no Space after it yet.
     pub fn in_word(&self) -> bool { !self.text.is_empty() && self.suffix.is_empty() }
+    /// Nothing is remembered about the text before the caret: there is nothing a click could spoil.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.suffix.is_empty() && self.context.is_empty() && self.undo.is_none() && self.manual.is_none()
+    }
     pub fn version(&self) -> u64 { self.version }
     /// The layout the word was typed in.
     pub fn layout_id(&self) -> &str { &self.layout_id }

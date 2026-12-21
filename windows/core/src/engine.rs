@@ -286,6 +286,13 @@ impl Engine {
     /// Waiting for the window to apply a layout Yasno selected.
     fn switching(&self) -> bool { self.switch.is_some() && !self.switch_failed }
 
+    /// A click now would change something: text before the caret is remembered, keys are held, or
+    /// a Shift is down (Shift+click is no tap). Otherwise the shell need not watch the mouse:
+    /// Windows calls a mouse hook for every movement, and the pointer waits for the answer.
+    pub fn follows_clicks(&self) -> bool {
+        self.enabled && (self.holding() || !self.shifts.is_empty() || !self.typing.is_empty())
+    }
+
     /// A click: the caret may be anywhere now.
     pub fn caret_moved(&mut self) { self.lose_caret("mouse click"); }
 

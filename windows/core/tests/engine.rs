@@ -312,6 +312,39 @@ fn the_layout_follows_the_correction() {
     assert_eq!(sim.app.layout, RU);
 }
 
+/// The shell watches the mouse only while this says so: a click must never be missed while it
+/// could leave a known word, held keys or a Shift tap behind.
+#[test]
+fn clicks_matter_only_while_something_is_known_about_the_caret() {
+    let us = layouts::us();
+    let ctx = |now| Context { now, layout: Some(US) };
+    let press = |e: &mut Engine, text: &str, now: u64| for k in keys(text, &us, false) { e.key(k, Source::User, ctx(now)); };
+    let mut engine = Engine::new(Arc::new(standard()));
+    assert!(!engine.follows_clicks());
+    press(&mut engine, "gh", 10);
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(!engine.follows_clicks());
+
+    // Shift held: Shift+click is no tap.
+    engine.key(key(vk::LSHIFT, LSHIFT_SCAN, true), Source::User, ctx(20));
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(engine.follows_clicks());
+    engine.key(key(vk::LSHIFT, LSHIFT_SCAN, false), Source::User, ctx(30));
+    assert!(!engine.follows_clicks());
+
+    // A finished word is held for its check; the context after it is known too.
+    press(&mut engine, "hello ", 40);
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(engine.follows_clicks(), "keys are held until the check is answered");
+
+    engine.set_enabled(false, ctx(50));
+    press(&mut engine, "hello", 60);
+    assert!(!engine.follows_clicks(), "paused or an excluded application");
+}
+
 /// The sentences used for timing tests: what the user means, in which language, and the
 /// layout the field starts in. The keys are those of the meant text on its own layout.
 const MEANT: &[(&str, &str, &str)] = &[

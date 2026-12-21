@@ -1,0 +1,28 @@
+<!doctype html><meta charset="utf-8"><title>text:|||</title>
+<!-- Fields as web applications draw them, for the end-to-end tests. The title shows what they hold.
+     a: a plain field. q: a search box that highlights the first suggestion after every key: the
+     browser then reports the focus on the suggestion. s: a search as in Slack, an editable
+     element that opens with a suggestion highlighted already. -->
+<input id="a" autofocus>
+<input id="q" role="combobox" aria-expanded="true" aria-controls="ql" aria-autocomplete="list">
+<ul id="ql" role="listbox"></ul>
+<button id="open">Search</button>
+<div id="dialog" role="dialog"></div>
+<script>
+const $ = id => document.getElementById(id);
+let n = 0;
+const show = () => { document.title = ["text:" + $("a").value, $("q").value, $("s")?.innerText ?? "", ""].join("|").replace(/[\u00a0\n]/g, " "); };
+const suggest = (field, list) => {
+  n++;
+  list.innerHTML = [0, 1, 2].map(i => `<li role="option" id="o${n}_${i}" aria-selected="${i == 0}">line ${n} ${i}</li>`).join("");
+  field.setAttribute("aria-activedescendant", `o${n}_0`);
+};
+$("a").oninput = show;
+$("q").oninput = () => { show(); suggest($("q"), $("ql")); };
+$("open").onclick = () => {
+  $("dialog").innerHTML = `<div id="s" contenteditable="true" role="combobox" aria-expanded="true" aria-controls="sl" style="border:1px solid"></div><ul id="sl" role="listbox"></ul>`;
+  suggest($("s"), $("sl"));
+  $("s").oninput = () => { show(); suggest($("s"), $("sl")); };
+  $("s").focus();
+};
+</script>

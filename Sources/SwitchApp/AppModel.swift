@@ -310,7 +310,11 @@ final class AppModel: ObservableObject {
         focusObserver = nil
         observedPID = pid
         focusedElement = nil
-        accessibilityQueue.async { AccessibleEditor.forgetField(); AccessibleEditor.prepareApplication(pid: pid) }
+        accessibilityQueue.async {
+            AccessibleEditor.forgetField(); AccessibleEditor.prepareApplication(pid: pid)
+            // The focus it already had is not always announced again.
+            AccessibleEditor.rememberFocusedField(pid: pid)
+        }
         var observer: AXObserver?
         // The notification carries the new element; no AX request is made on main.
         let callback: AXObserverCallback = { _, element, notification, context in
@@ -497,13 +501,14 @@ final class AppModel: ObservableObject {
             guard !outOfTime("focus lookup") else { return }
             let lookupStart = ProcessInfo.processInfo.systemUptime
             guard self.monitor.noInputSince(token.revision),
-                  let editor = AccessibleEditor.focused(pid: token.pid, typed: true) else {
+                  var editor = AccessibleEditor.focused(pid: token.pid, typed: true) else {
                 Trace.correction.info("no focused field pid=\(token.pid) live=\(whileTyping) after \(Trace.milliseconds(since: lookupStart)) ms")
                 if self.monitor.revision == token.revision {
                     Diagnostics.noteFocusLookup("no_field", pid: token.pid, extra: Self.diagnostic(token, live: whileTyping))
                 }
                 return
             }
+            if let field = editor.fieldBehind(token, deadline: deadline) { editor = field }
             let lookup = Trace.milliseconds(since: lookupStart)
             // Checked before any further AX request: a blocked field costs no canvas or panel lookup.
             if whileTyping, let blocked = self.liveBlocked, CFEqual(blocked.element, editor.element),
@@ -836,10 +841,11 @@ final class AppModel: ObservableObject {
                 }
             }
             // The word just typed or the last edit, still at the caret, shows which field has the keys.
-            guard let editor = AccessibleEditor.focused(pid: app.processIdentifier, typed: expectedToken != nil || receipt != nil) else {
+            guard var editor = AccessibleEditor.focused(pid: app.processIdentifier, typed: expectedToken != nil || receipt != nil) else {
                 if expectedToken == nil { switchOnly() }
                 return
             }
+            if let expectedToken, let field = editor.fieldBehind(expectedToken, deadline: deadline) { editor = field }
             // A keystroke edit is undone with keystrokes too: such a field has nothing to read back.
             if editor.isCanvasTypingTarget || (!editor.showsSuggestions && receipt?.keystrokes != nil && receipt.map { CFEqual($0.editor.element, editor.element) } == true) {
                 // Some keys of the word may have gone to another field: nothing to erase by count.

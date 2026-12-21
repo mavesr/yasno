@@ -1,0 +1,58 @@
+name: macOS
+
+on:
+  push:
+    paths: ["Sources/SwitchApp/**", "Sources/SwitchCore/**", "Tests/**", "scripts/e2e/**", ".github/workflows/macos.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Versions
+        run: sw_vers; swift --version; defaults read "/Applications/Google Chrome.app/Contents/Info.plist" CFBundleShortVersionString; csrutil status
+      - name: Build Ясно
+        run: YASNO_SIGNING_IDENTITY=- YASNO_APP_PATH="$RUNNER_TEMP/Ясно.app" ./scripts/build.sh
+      - name: Permissions and layouts of this throwaway machine
+        run: |
+          swiftc -O scripts/e2e/type.swift -o "$RUNNER_TEMP/type"
+          for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
+            sudo sqlite3 "$db" ".schema access" | head -30
+            for client in "local.yasno.switcher|0" "$RUNNER_TEMP/type|1" "/bin/bash|1" "/bin/zsh|1"; do
+              for service in kTCCServiceAccessibility kTCCServiceListenEvent kTCCServicePostEvent; do
+                sudo sqlite3 "$db" "insert or replace into access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) values ('$service', '${client%|*}', ${client#*|}, 2, 4, 1, 'UNUSED', 0)" || true
+              done
+            done
+          done
+          sudo killall tccd || true
+          cat > "$RUNNER_TEMP/layouts.swift" <<'S'
+          import Carbon
+          for id in ["com.apple.keylayout.ABC", "com.apple.keylayout.Russian"] {
+              let list = TISCreateInputSourceList([kTISPropertyInputSourceID as String: id] as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource]
+              print(id, list?.first.map { TISEnableInputSource($0) } as Any)
+          }
+          S
+          swift "$RUNNER_TEMP/layouts.swift"
+      - name: Type into Chrome with Ясно running
+        run: |
+          log stream --level info --style compact --predicate 'subsystem == "local.yasno.switcher"' > "$RUNNER_TEMP/trace.log" 2>&1 &
+          open "$RUNNER_TEMP/Ясно.app"
+          sleep 8
+          "$RUNNER_TEMP/Ясно.app/Contents/MacOS/Yasno" --diagnose || true
+          status=0
+          "$RUNNER_TEMP/type" "$PWD/scripts/e2e/page.html" "$RUNNER_TEMP/profile" || status=$?
+          sleep 1
+          cut -c1-220 "$RUNNER_TEMP/trace.log" | tail -150
+          screencapture -x "$RUNNER_TEMP/screen.png" || true
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen
+          path: ${{ runner.temp }}/screen.png
+          if-no-files-found: ignore

@@ -13,6 +13,8 @@ struct AccessibleEditor {
     /// The focus is on a suggestion shown for this field (see `focused`): only the typed text,
     /// read back, shows that the keys go here. Never edited blind.
     var showsSuggestions = false
+    /// The suggestion the application reports instead of the field, then.
+    var suggestion: AXUIElement?
 
     /// The App Store build runs in the App Sandbox, which refuses AX requests to other
     /// applications (kAXErrorCannotComplete) while posting keys still works. There every
@@ -166,6 +168,11 @@ struct AccessibleEditor {
         if editor.canSelect, !editor.isPassword { editor.remember() }
     }
 
+    /// The field that has the focus already when its application comes to the front. Never on main.
+    static func rememberFocusedField(pid: pid_t) {
+        if let editor = reportedFocus(pid: pid), !editor.standsForField, editor.canSelect { editor.remember() }
+    }
+
     func remember() {
         let field = AccessibleEditor(element: element, pid: pid)
         Self.lastField.withLockUnchecked { $0 = field }
@@ -179,7 +186,58 @@ struct AccessibleEditor {
         guard let editor = reportedFocus(pid: pid) else { return nil }
         guard typed, !editor.standsForField, let field = lastField.withLockUnchecked({ $0 }), field.pid == pid,
               !CFEqual(field.element, editor.element), !editor.canSelect else { return editor }
-        return AccessibleEditor(element: field.element, pid: pid, showsSuggestions: true)
+        return AccessibleEditor(element: field.element, pid: pid, showsSuggestions: true, suggestion: editor.element)
+    }
+
+    /// The page reports a suggestion and the field behind it was never announced (a search may open
+    /// with its first line already highlighted), or the one known holds another text. The text
+    /// fields of the page are asked for the word just typed: it is the field only if no other one
+    /// holds that word at its caret. Never on main: the browser walks the page once for the list.
+    func fieldBehind(_ token: KeyboardMonitor.Token, deadline: TimeInterval) -> AccessibleEditor? {
+        guard !standsForField, !(showsSuggestions ? holds(token) : canSelect),
+              let page = Self.webArea(of: suggestion ?? element) else { return nil }
+        let query: [String: Any] = ["AXSearchKey": "AXTextFieldSearchKey", "AXDirection": "AXDirectionNext",
+                                    "AXResultsLimit": 32, "AXImmediateDescendantsOnly": false]
+        var raw: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString,
+                                                         query as CFDictionary, &raw) == .success,
+              let fields = raw as? [AXUIElement] else { return nil }
+        let field = Self.only(fields) { element in
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+            AXUIElementSetMessagingTimeout(element, 0.12)
+            return AccessibleEditor(element: element, pid: pid).holds(token)
+        }
+        guard let field else { return nil }
+        let editor = AccessibleEditor(element: field, pid: pid, showsSuggestions: true, suggestion: suggestion ?? element)
+        guard !editor.isPassword else { return nil }
+        editor.remember()
+        return editor
+    }
+
+    /// The one item that matches. None when another matches too, or when one could not be asked.
+    static func only<Item>(_ items: [Item], where matches: (Item) -> Bool?) -> Item? {
+        var found: Item?
+        for item in items {
+            guard let match = matches(item) else { return nil }
+            guard match else { continue }
+            guard found == nil else { return nil }
+            found = item
+        }
+        return found
+    }
+
+    /// The page the element is in: its web area.
+    private static func webArea(of element: AXUIElement) -> AXUIElement? {
+        var current = element
+        for _ in 0..<80 {
+            var role: CFTypeRef?, parent: CFTypeRef?
+            AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role)
+            if role as? String == "AXWebArea" { return current }
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parent) == .success,
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+            current = unsafeBitCast(parent, to: AXUIElement.self)
+        }
+        return nil
     }
 
     private static func reportedFocus(pid: pid_t) -> AccessibleEditor? {
@@ -383,19 +441,27 @@ struct AccessibleEditor {
                       stillValid: () -> Bool) -> CFRange? {
         // An unsupported field must not consume the entire caret timeout first.
         guard canSelect else { return nil }
-        let count = token.text.utf16.count + token.suffix.utf16.count
         let deadline = min(operationDeadline ?? .infinity, ProcessInfo.processInfo.systemUptime + Self.acknowledgementTimeout)
         var delay: TimeInterval = 0.002 // Back off: each probe is two AX requests to a busy renderer.
         repeat {
             guard ProcessInfo.processInfo.systemUptime < deadline, stillValid(), !IsSecureEventInputEnabled() else { return nil }
-            if let caret = selection, caret.length == 0, caret.location >= count,
-               let actual = text(in: CFRange(location: caret.location - count, length: count)),
-               WordBoundary.matches(actual, word: token.text, suffix: token.suffix) { return caret }
+            if let caret = caret(after: token) { return caret }
             Thread.sleep(forTimeInterval: delay)
             delay = min(delay * 2, 0.016)
         } while ProcessInfo.processInfo.systemUptime < deadline
         return nil
     }
+
+    /// The caret, if the typed word and what follows it end right there.
+    private func caret(after token: KeyboardMonitor.Token) -> CFRange? {
+        let count = token.text.utf16.count + token.suffix.utf16.count
+        guard let caret = selection, caret.length == 0, caret.location >= count,
+              let actual = text(in: CFRange(location: caret.location - count, length: count)),
+              WordBoundary.matches(actual, word: token.text, suffix: token.suffix) else { return nil }
+        return caret
+    }
+
+    private func holds(_ token: KeyboardMonitor.Token) -> Bool { canSelect && caret(after: token) != nil }
 
     func text(in range: CFRange) -> String? {
         guard range.location >= 0, range.length >= 0, range.length <= 4096 else { return nil }

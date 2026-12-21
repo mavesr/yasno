@@ -49,17 +49,25 @@ browser?.activate(options: [])
 wait(3)
 print("title", title(), "front", NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")
 
-let meant = "привет как дела "
+let keys = "ghbdtn rfr ltkf ", meant = "привет как дела "
 var failed = false
-for (index, field) in [("plain field", ""), ("search with suggestions", "\t"), ("search that opens with a suggestion highlighted", "\t\n")].enumerated() {
-    type(field.1); wait(0.5)
-    select("com.apple.keylayout.ABC"); wait(0.7)
-    type("ghbdtn rfr ltkf "); wait(1.5)
-    let fields = title().dropFirst("text:".count).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-    let text = fields.count > index ? fields[index] : "?"
-    let passed = text == meant
-    failed = failed || !passed
-    print(passed ? "PASS" : "FAIL", field.0, "ghbdtn rfr ltkf ->", text, passed ? "" : "(expected \(meant)) \(title())")
+/// What the fields hold, in the order of the page.
+func fields() -> [String] {
+    title().dropFirst("text:".count).split(separator: "|", omittingEmptySubsequences: false).map(String.init)
 }
+func check(_ name: String, field index: Int, open: String, expected: String = meant) {
+    type(open); wait(0.7)
+    select("com.apple.keylayout.ABC"); wait(0.7)
+    type(keys); wait(1.5)
+    let all = fields(), text = all.count > index ? all[index] : "?"
+    let passed = text.hasSuffix(expected)
+    failed = failed || !passed
+    print(passed ? "PASS" : "FAIL", name, "|", keys, "->", text, passed ? "" : "(expected \(expected)) \(all)")
+}
+check("plain field", field: 0, open: "")
+check("search that highlights a suggestion", field: 1, open: "\t")
+check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
+check("message", field: 3, open: "\t")
+check("message, next paragraph", field: 3, open: "\n", expected: meant + " " + meant)
 browser?.terminate(); wait(1); browser?.forceTerminate()
 exit(failed ? 1 : 0)

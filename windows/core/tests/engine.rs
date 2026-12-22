@@ -10,6 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
+use yasno_core::typing::Decision;
 use yasno_core::engine::{vk, Answer, Context, Effect, Engine, Output, RawKey, Source, Timer};
 use yasno_core::{layouts, CorrectionRequest, Detector, KeyboardLayout};
 
@@ -213,7 +214,7 @@ impl Sim {
         let correction = check.request(&all, &HashSet::new(), preferred.as_deref(), true)
             .filter(|r: &CorrectionRequest| self.detector.may_correct(r))
             .and_then(|r| self.detector.correction(&r, &check.context))
-            .map(|s| (s.replacement, s.target.id.clone()));
+            .map(|s| Decision::new(check.version, s));
         let reason = correction.is_none().then_some("no correction");
         self.posted.push_back(Posted::Answer(Answer { version: check.version, gated, correction, reason }));
     }
@@ -381,7 +382,7 @@ fn nothing_is_edited_until_it_is_known_where_the_focus_went() {
     assert!(sim.engine.doubt_focus());
     let version = sim.engine.typing.version();
     let ctx = Context { now: sim.now, layout: Some(US) };
-    sim.engine.answer(Answer { version, gated: false, correction: Some(("при".into(), RU.into())), reason: None }, ctx);
+    sim.engine.answer(Answer { version, gated: false, correction: Some(Decision { version, replacement: "при".into(), target_id: RU.into(), lead: None }), reason: None }, ctx);
     assert!(sim.engine.take_effects().iter().all(|e| !matches!(e, Effect::Send(_))), "no edit in a field nobody knows");
     // It was another field: the word and the answer are gone.
     sim.engine.focus_changed(ctx);

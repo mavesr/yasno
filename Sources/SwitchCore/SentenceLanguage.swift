@@ -17,6 +17,9 @@ extension Detector {
     /// A word the frequency list lacks and the spelling service knows, and one nobody knows.
     private static let formWeight = -12.0, unknownWeight = -16.0
 
+    /// One of the three thousand most common words.
+    private static let everydayWeight = -8.0
+
     /// How far back the sentence is read, and how many of its words one edit corrects.
     private static let sentenceWords = 10, leadWords = 8
     /// Where the text cannot be read the edit presses a key for every character of it.
@@ -46,19 +49,21 @@ extension Detector {
     /// in `target`. `context` is everything before it and ends in `run`, the text typed there on
     /// the same layout with nothing in between; the rest was in the field and is right as it stands.
     private func evidence(run: String, context: String, source: KeyboardLayout, target: KeyboardLayout) -> Double {
-        let line = context.split(separator: "\n", omittingEmptySubsequences: false).last ?? ""
-        let typed = run.split(whereSeparator: \.isWhitespace), earlier = line.dropLast(run.count).split(whereSeparator: \.isWhitespace)
+        // Another line, or after a Tab another field, is another text.
+        let line = context.reversed().prefix { $0 != "\t" && !$0.isNewline }.count
+        let run = run.suffix(line), before = context.suffix(line).dropLast(run.count)
+        let typed = run.split(whereSeparator: \.isWhitespace), earlier = before.split(whereSeparator: \.isWhitespace)
         let words = earlier.map { ($0, false) } + typed.map { ($0, true) }
         // The sentences before this one: they may be in the other language, and never decide alone.
-        var sentence = 0.0, before = 0.0, ended = false
+        var sentence = 0.0, others = 0.0, ended = false
         for (word, typed) in words.suffix(Self.sentenceWords).reversed() {
             if word.last.map({ ".!?".contains($0) }) == true { ended = true }
             guard let read = reading(of: String(word), source: source, target: target) else { continue }
             let odds = weight(typed ? read.other : read.core, languages: target.languages) - weight(read.core, languages: source.languages)
             let capped = min(max(odds, -Self.wordLimit), Self.wordLimit)
-            if ended { before += capped } else { sentence += capped }
+            if ended { others += capped } else { sentence += capped }
         }
-        return sentence + min(max(before / 2, -Self.earlierLimit), Self.earlierLimit)
+        return sentence + min(max(others / 2, -Self.earlierLimit), Self.earlierLimit)
     }
 
     /// Judges a word by its sentence. `own` is what the word alone gave: another layout, a
@@ -78,8 +83,9 @@ extension Detector {
         let before = evidence(run: run, context: context, source: source, target: target)
         let total = before + min(max(other - native, -Self.wordLimit), Self.wordLimit)
         if let own, own.target.id == target.id {
-            // A name the typed language lacks stays in a sentence of that language.
-            if before <= -Self.sentenceSwitch, total < Self.sentenceSwitch { return nil }
+            // A name the typed language lacks stays in a sentence of that language; этот and если
+            // are no names, whatever the words before them look like.
+            if before <= -Self.sentenceSwitch, total < Self.sentenceSwitch, other < Self.everydayWeight { return nil }
             return total >= Self.sentenceLead ? withLead(own, run: run, request: request) : own
         }
         // A word only the typed layout knows stays: a name, or a quoted word.

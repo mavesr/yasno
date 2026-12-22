@@ -203,7 +203,7 @@ impl Detector {
         if let Some(&(_, correction)) = COMMON_MISSPELLINGS.iter().find(|(w, _)| *w == lower_core) {
             if self.rank(correction, &source.languages).is_some() && !q.ignored.contains(correction) {
                 let text = if capitalized { chars::capitalize_first(correction) } else { correction.to_string() };
-                return Some(Suggestion { original: word.into(), replacement: text + suffix, target: source, score: 1.0 });
+                return Some(Suggestion { original: word.into(), replacement: text + suffix, target: source, score: 1.0, lead: None });
             }
         }
         if self.rank(&core, &source.languages).is_some() { return None; }
@@ -211,7 +211,7 @@ impl Detector {
         if let Some(whole) = self.contraction(&core, &source.languages) {
             if !q.ignored.contains(&whole) {
                 let text = if whole.starts_with("i'") || capitalized { chars::capitalize_first(&whole) } else { whole };
-                return Some(Suggestion { original: word.into(), replacement: text + suffix, target: source, score: 1.0 });
+                return Some(Suggestion { original: word.into(), replacement: text + suffix, target: source, score: 1.0, lead: None });
             }
         }
         // Valid text is never respelled: a form of another language typed with this alphabet.
@@ -261,7 +261,7 @@ impl Detector {
                     let style = raw_core.chars().find(|&c| is_apostrophe(c)).map(String::from)
                         .unwrap_or_else(|| source.apostrophe_glyph().to_string());
                     return Some(Suggestion { original: word.into(), replacement: style_apostrophe(guess, &style) + suffix,
-                                             target: source, score: 0.2 });
+                                             target: source, score: 0.2, lead: None });
                 }
             }
         }
@@ -312,7 +312,7 @@ impl Detector {
         let lower_output = output.to_lowercase();
         if q.ignored.contains(&lower_output) || q.ignored.contains(&canonical(&lower_output)) { return None; }
         Some(Suggestion { original: word.into(), replacement: output + suffix, target: chosen.target,
-                          score: (50_001.0 / chosen.rank as f64).log10() })
+                          score: (50_001.0 / chosen.rank as f64).log10(), lead: None })
     }
 
     /// How much rarer a word with a slip typed in the wrong layout is than one typed in the

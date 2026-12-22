@@ -26,8 +26,9 @@ final class ReportedWordTests: XCTestCase {
         func decide(_ text: String, _ source: KeyboardLayout, typing: Bool = false, paused: Bool = false) -> String? {
             let request = CorrectionRequest(text: text, source: source, layouts: active, preferredTargetID: ru.id,
                                             correctSpelling: true, whileTyping: typing, paused: paused)
-            guard detector.mayCorrect(request) else { return nil }
-            return detector.correction(request, context: "")?.replacement
+            guard detector.mayCorrect(request), let found = detector.correction(request, context: "") else { return nil }
+            // The layout may follow a word that is right as it stands.
+            return found.changesText ? found.replacement : nil
         }
         XCTAssertEqual(decide("tot", abc), "еще")
         XCTAssertEqual(decide("Tot", abc), "Еще")

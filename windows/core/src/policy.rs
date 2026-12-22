@@ -20,6 +20,8 @@ pub struct CorrectionRequest<'a> {
     pub live_converted: bool,
     /// Typing stopped on a word too short to be checked while it is typed.
     pub paused: bool,
+    /// The text typed right before the word on the same layout, with nothing in between.
+    pub run: String,
 }
 
 impl<'a> CorrectionRequest<'a> {
@@ -32,8 +34,10 @@ impl<'a> CorrectionRequest<'a> {
         all.extend(ignored.iter().map(|w| canonical(&w.to_lowercase())));
         CorrectionRequest { text: text.into(), source, layouts: layouts.to_vec(), ignored: all,
                             preferred_target_id: preferred_target_id.map(String::from), correct_spelling,
-                            while_typing, live_converted, paused }
+                            while_typing, live_converted, paused, run: String::new() }
     }
+
+    pub fn after(self, run: &str) -> Self { CorrectionRequest { run: run.into(), ..self } }
 
     fn with_text(&self, text: &str) -> Self { CorrectionRequest { text: text.into(), ..self.clone() } }
 
@@ -67,7 +71,7 @@ impl Detector {
     /// Checked before input is held. False means no correction can follow.
     pub fn may_correct(&self, r: &CorrectionRequest) -> bool {
         if r.is_ignored() { return false; }
-        if let Some(prefix) = r.opening_symbols() { return self.may_correct(&r.with_text(chars::drop_first(&r.text, count(&prefix)))); }
+        if let Some(prefix) = r.opening_symbols() { return self.may_correct(&r.with_text(chars::drop_first(&r.text, count(&prefix))).after(&format!("{}{prefix}", r.run))); }
         if let Some(suffix) = r.closing_symbols() { return self.may_correct(&r.with_text(chars::drop_last(&r.text, count(&suffix)))); }
         if r.live_converted {
             if r.while_typing || !r.correct_spelling { return false; }
@@ -78,6 +82,7 @@ impl Detector {
             self.may_suggest_while_typing(&r.text, r.source, &r.layouts, &r.ignored, r.correct_spelling)
         } else {
             self.may_suggest_completed(&r.text, r.source, &r.layouts, &r.ignored, r.correct_spelling)
+                || self.sentence_correction(r, &r.run, None).is_some()
         }
     }
 
@@ -85,25 +90,27 @@ impl Detector {
     pub fn correction<'a>(&self, r: &CorrectionRequest<'a>, context: &str) -> Option<Suggestion<'a>> {
         if r.is_ignored() { return None; }
         if let Some(prefix) = r.opening_symbols() {
-            let inner = r.with_text(chars::drop_first(&r.text, count(&prefix)));
+            let inner = r.with_text(chars::drop_first(&r.text, count(&prefix))).after(&format!("{}{prefix}", r.run));
             return self.correction(&inner, &format!("{context}{prefix}")).map(|s| Suggestion {
-                original: r.text.clone(), replacement: format!("{prefix}{}", s.replacement), target: s.target, score: s.score });
+                original: r.text.clone(), replacement: format!("{prefix}{}", s.replacement), target: s.target, score: s.score, lead: None });
         }
         if let Some(suffix) = r.closing_symbols() {
             let inner = r.with_text(chars::drop_last(&r.text, count(&suffix)));
             return self.correction(&inner, context).map(|s| Suggestion {
-                original: r.text.clone(), replacement: s.replacement + &suffix, target: s.target, score: s.score });
+                original: r.text.clone(), replacement: s.replacement + &suffix, target: s.target, score: s.score, lead: s.lead });
         }
         let q = r.query().context(context);
         if r.live_converted {
             if r.while_typing || !r.correct_spelling { return None; }
             return self.suggest_spelling(&r.text, r.source, &r.layouts, q);
         }
-        if r.while_typing && r.paused { return self.suggest_after_pause(&r.text, r.source, &r.layouts, q, r.correct_spelling); }
-        if r.while_typing {
+        let own = if r.while_typing && r.paused {
+            self.suggest_after_pause(&r.text, r.source, &r.layouts, q, r.correct_spelling)
+        } else if r.while_typing {
             self.suggest_while_typing(&r.text, r.source, &r.layouts, q, r.correct_spelling)
         } else {
             self.suggest_completed(&r.text, r.source, &r.layouts, q, r.correct_spelling)
-        }
+        };
+        self.sentence_correction(r, context, own)
     }
 }

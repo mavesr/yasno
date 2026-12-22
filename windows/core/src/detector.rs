@@ -43,7 +43,12 @@ pub struct Suggestion<'a> {
     pub replacement: String,
     pub target: &'a KeyboardLayout,
     pub score: f64,
+    pub lead: Option<Lead>,
 }
+
+/// Words typed before this one that the same edit corrects, with the spaces after them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lead { pub typed: String, pub read: String }
 
 /// What surrounds a word: exceptions, the layout the user chose last, the text before it.
 #[derive(Clone, Copy, Debug)]
@@ -421,7 +426,7 @@ impl Detector {
                     None => sum,
                 }
             });
-            Some(Suggestion { original: text.into(), replacement: converted, target, score })
+            Some(Suggestion { original: text.into(), replacement: converted, target, score, lead: None })
         }).collect();
         // A glyph shared by RU and UK must still change on the first tap when
         // another available layout gives a different glyph (e.g. % → $, п → g).
@@ -553,7 +558,7 @@ impl Detector {
                 else if judged_length == 3 { 4_000 } else { 50_000 };
             if candidate_rank > max_rank { continue; }
             let score = (50_001.0 / candidate_rank as f64).log10();
-            candidates.push(Suggestion { original: word.into(), replacement: converted, target, score });
+            candidates.push(Suggestion { original: word.into(), replacement: converted, target, score, lead: None });
         }
         // Unknown compounds are a fallback only. Only Cyrillic → Latin qualifies.
         if candidates.is_empty() && source_rank.is_none() && !capitals && !unusual_capitals && source.is_cyrillic() {
@@ -561,7 +566,7 @@ impl Detector {
                 let Some(converted) = source.convert(word, target) else { continue };
                 if converted == word || !self.is_common_latin_compound(&converted, &target.languages) { continue; }
                 candidates.push(Suggestion { original: word.into(), replacement: converted, target,
-                                             score: (50_001.0f64 / 40_000.0).log10() });
+                                             score: (50_001.0f64 / 40_000.0).log10(), lead: None });
             }
         }
         // The spelling service and the rare forms after the list know inflections the
@@ -603,7 +608,7 @@ impl Detector {
                     if !manual && source.is_cyrillic() && !inner.target.is_cyrillic() && count(&letters_of(core)) < 4
                         && source.convert(mark, inner.target).as_deref() != Some(mark) { return None; }
                     return Some(Suggestion { original: word.into(), replacement: inner.replacement + mark,
-                                             target: inner.target, score: inner.score });
+                                             target: inner.target, score: inner.score, lead: None });
                 }
             }
             return None;
@@ -667,7 +672,7 @@ impl Detector {
             // Also before punctuation the target layout has on these keys (ueuk^ → гугл,).
             let core = core_and_suffix(&lower).0;
             if !(q.ignored.contains(&lower) || (!core.is_empty() && q.ignored.contains(core))) { continue; }
-            matches.push(Suggestion { original: word.into(), replacement: converted, target, score: EXCEPTION_SCORE });
+            matches.push(Suggestion { original: word.into(), replacement: converted, target, score: EXCEPTION_SCORE, lead: None });
         }
         if matches.is_empty() { return None; }
         let base = core_and_suffix(word).0;
@@ -709,7 +714,7 @@ impl Detector {
         if count(word) > 512 { return None; }
         for &target in layouts.iter().filter(|t| t.id != source.id) {
             if let Some(output) = web_address::converted(word, source, target) {
-                return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE });
+                return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE, lead: None });
             }
         }
         None
@@ -726,7 +731,7 @@ impl Detector {
                 if count(last) == 2 && !first.chars().any(|c| is_number(c) || c == '_' || c == '-')
                     && self.rank(first, &target.languages).is_none() { continue; }
             }
-            return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE });
+            return Some(Suggestion { original: word.into(), replacement: output, target, score: PATTERN_SCORE, lead: None });
         }
         None
     }
@@ -745,13 +750,13 @@ impl Detector {
             // The whole key sequence first (ьз3б → mp3,), then punctuation typed as itself (ьз3, → mp3,).
             if let Some(converted) = source.convert(word, target) {
                 if converted != word && is_term(core_and_suffix(&converted).0, target) {
-                    return Some(Suggestion { original: word.into(), replacement: converted, target, score: TERM_SCORE });
+                    return Some(Suggestion { original: word.into(), replacement: converted, target, score: TERM_SCORE, lead: None });
                 }
             }
             if !suffix.is_empty() {
                 if let Some(converted) = source.convert(core, target) {
                     if converted != core && is_term(&converted, target) {
-                        return Some(Suggestion { original: word.into(), replacement: converted + suffix, target, score: TERM_SCORE });
+                        return Some(Suggestion { original: word.into(), replacement: converted + suffix, target, score: TERM_SCORE, lead: None });
                     }
                 }
             }
@@ -864,7 +869,7 @@ impl Detector {
                 }
                 false
             });
-            if confident { candidates.push(Suggestion { original: word.into(), replacement: converted, target, score: 0.0 }); }
+            if confident { candidates.push(Suggestion { original: word.into(), replacement: converted, target, score: 0.0, lead: None }); }
         }
         let preference = self.contextual_preference(q.context, &candidates).or_else(|| q.preferred.map(String::from));
         if let Some(p) = candidates.iter().find(|c| Some(&c.target.id) == preference.as_ref()) { return Some(p.clone()); }
@@ -872,14 +877,18 @@ impl Detector {
     }
 
     /// Text typed on a Ukrainian layout is not switched to Russian while the word is typed.
-    fn live_targets<'a>(layouts: &[&'a KeyboardLayout], source: &KeyboardLayout) -> Vec<&'a KeyboardLayout> {
-        if !source.has_language(Language::Ukrainian) { return layouts.to_vec(); }
-        layouts.iter().copied().filter(|l| !l.has_language(Language::Russian)).collect()
+    fn live_targets<'a>(&self, layouts: &[&'a KeyboardLayout], word: &str, source: &KeyboardLayout) -> Vec<&'a KeyboardLayout> {
+        // услу… starts услугами: on the Ukrainian layout, as on the Russian one, it is not Ecke.
+        let cyrillic_word = count(word) >= 4 && Self::counterpart(source, layouts).is_some_and(|other| source.convert(word, other)
+            .is_some_and(|read| self.is_native_prefix(&read, &other.languages)));
+        let layouts: Vec<&'a KeyboardLayout> = layouts.iter().copied().filter(|l| !cyrillic_word || l.is_cyrillic()).collect();
+        if !source.has_language(Language::Ukrainian) { return layouts; }
+        layouts.into_iter().filter(|l| !l.has_language(Language::Russian)).collect()
     }
 
     pub fn suggest_while_typing<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
                                     q: Query, spelling_aware: bool) -> Option<Suggestion<'a>> {
-        let layouts = Self::live_targets(layouts, source);
+        let layouts = self.live_targets(layouts, word, source);
         if count(word) < 4 || q.ignored.contains(&word.to_lowercase()) { return None; }
         if self.is_native_prefix(word, &source.languages) || Self::is_exception_prefix(word, q.ignored) { return None; }
         if let Some(address) = self.suggest_address(word, source, &layouts) {
@@ -911,7 +920,7 @@ impl Detector {
 
     pub fn may_suggest_while_typing(&self, word: &str, source: &KeyboardLayout, layouts: &[&KeyboardLayout],
                                     ignored: &HashSet<String>, spelling_aware: bool) -> bool {
-        let layouts = Self::live_targets(layouts, source);
+        let layouts = self.live_targets(layouts, word, source);
         if count(word) < 4 || ignored.contains(&word.to_lowercase()) || self.is_native_prefix(word, &source.languages)
             || Self::is_exception_prefix(word, ignored) { return false; }
         if let Some(address) = self.suggest_address(word, source, &layouts) {
@@ -935,7 +944,7 @@ impl Detector {
     /// it may still grow into a native word (рус → руслан).
     pub fn suggest_after_pause<'a>(&self, word: &str, source: &'a KeyboardLayout, layouts: &[&'a KeyboardLayout],
                                    q: Query, spelling_aware: bool) -> Option<Suggestion<'a>> {
-        let layouts = Self::live_targets(layouts, source);
+        let layouts = self.live_targets(layouts, word, source);
         if count(word) < 2 || q.ignored.contains(&word.to_lowercase()) || self.is_native_prefix(word, &source.languages)
             || Self::is_exception_prefix(word, q.ignored) { return None; }
         // As while typing: a bare name.tld may be the start of a word (зароютс → pfhj.nc).
@@ -968,7 +977,7 @@ impl Detector {
             if target.id == source.id { return None; }
             let output = source.convert(word, target)?;
             (output != word && is_one_letter_word(&output, &target.languages))
-                .then(|| Suggestion { original: word.into(), replacement: output, target, score: 1.0 })
+                .then(|| Suggestion { original: word.into(), replacement: output, target, score: 1.0, lead: None })
         }).collect();
         // An initial inside English text (D, P) stays when the context is the source language.
         if is_uppercase(first) && !candidates.is_empty() {

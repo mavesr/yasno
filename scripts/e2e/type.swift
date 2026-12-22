@@ -90,7 +90,7 @@ check("plain field", field: 0, open: "")
 check("search that highlights a suggestion", field: 1, open: "\t")
 check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
 check("message", field: 3, open: "\t")
-check("message, next paragraph", field: 3, open: "\n", expected: meant + " " + meant)
+check("message, next paragraph", field: 3, open: "\n", expected: meant + meant)
 // The same keys on the Ukrainian layout: привет is прівет there, ты где is ти где.
 check("Russian on the Ukrainian layout", field: 3, open: "\n", on: "Ukrainian")
 check("Russian on the Ukrainian layout, words of both languages", field: 3, open: "\n", keys: "ns e;t ljvf ", on: "Ukrainian", expected: "ты уже дома ")

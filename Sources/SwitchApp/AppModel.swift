@@ -635,7 +635,7 @@ final class AppModel: ObservableObject {
                                         caret: caret, stillValid: { self.monitor.noInputSince(token.revision) && !IsSecureEventInputEnabled() },
                                         commit: { self.monitor.commitGate(revision: token.revision, focusVerified: true) }, deadline: deadline, receiver: receiver())
             let panel = inPanel()
-            Trace.correction.info("edit pid=\(token.pid) live=\(whileTyping) result=\(String(describing: result), privacy: .public) total=\(Trace.milliseconds(since: lookupStart)) ms")
+            Trace.correction.info("edit pid=\(token.pid) live=\(whileTyping) result=\(String(describing: result), privacy: .public) suggestions=\(editor.showsSuggestions) total=\(Trace.milliseconds(since: lookupStart)) ms")
             let edit = Self.diagnostic(token, live: whileTyping, [
                 "result": String(describing: result), "replacement": replacement, "target": suggestion.target.id,
                 "lead": suggestion.lead, "panel": panel, "suggestions": editor.showsSuggestions, "total_ms": Trace.milliseconds(since: lookupStart)])

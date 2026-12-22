@@ -294,7 +294,8 @@ fn decide_with(f: &Fx, text: &str, source: &KeyboardLayout, layouts: &[&Keyboard
                preferred: Option<&str>) -> Option<String> {
     let r = CorrectionRequest::new(text, source, layouts, &none(), preferred, true, typing, false, paused);
     if !f.d.may_correct(&r) { return None; }
-    f.d.correction(&r, "").map(|s| s.replacement)
+    // The layout may follow a word that is right as it stands.
+    f.d.correction(&r, "").map(|s| s.replacement).filter(|s| s != text)
 }
 
 /// Mac 0.2.24: German "tot" ranked as common, so tot on Latin never became «еще», and «еще»

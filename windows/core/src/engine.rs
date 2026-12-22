@@ -119,8 +119,7 @@ pub enum Effect {
 pub struct Answer {
     pub version: u64,
     pub gated: bool,
-    /// The replacement and the layout it is in.
-    pub correction: Option<(String, String)>,
+    pub correction: Option<Decision>,
     /// Why there is none, for the diagnostic journal.
     pub reason: Option<&'static str>,
 }
@@ -480,7 +479,7 @@ impl Engine {
             self.note("skipped", |e| e.word_fields(&word, live, json!({"reason": reason})));
             return;
         }
-        let Some((replacement, target)) = answer.correction.clone() else {
+        let Some(decision) = answer.correction.clone() else {
             // A check while typing is answered only with a correction.
             if !live {
                 let reason = answer.reason.unwrap_or("no correction");
@@ -488,16 +487,21 @@ impl Engine {
             }
             return;
         };
-        let decision = Decision { version: self.typing.version(), replacement, target_id: target };
+        let decision = Decision { version: self.typing.version(), ..decision };
         let layouts = self.layouts.clone();
         let all: Vec<&KeyboardLayout> = layouts.iter().collect();
         let layout = self.typing.layout_id().to_string();
         if let Some(edit) = self.typing.apply(&decision, &all) {
-            self.corrections += 1;
             let deletions = edit.deletions;
-            self.note("edit", |_| json!({"result": "sent", "text": word, "layout": layout, "live": live,
-                                         "replacement": decision.replacement, "target": decision.target_id,
-                                         "deletions": deletions}));
+            let lead = decision.lead.as_ref().map(|l| l.typed.as_str()).unwrap_or_default();
+            if deletions == 0 && edit.insertion.is_empty() {
+                self.note("layout_only", |e| e.word_fields(&word, live, json!({"target": decision.target_id})));
+            } else {
+                self.corrections += 1;
+                self.note("edit", |_| json!({"result": "sent", "text": word, "layout": layout, "live": live,
+                                             "replacement": decision.replacement, "target": decision.target_id,
+                                             "lead": lead, "deletions": deletions}));
+            }
             self.edit(edit, batch, ctx);
         } else {
             self.note("skipped", |e| e.word_fields(&word, live, json!({

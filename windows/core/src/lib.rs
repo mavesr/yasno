@@ -16,6 +16,7 @@ pub mod layout_cycle;
 pub mod layouts;
 pub mod lexicon;
 pub mod policy;
+pub mod sentence;
 pub mod shift_tap;
 pub mod spelling;
 pub mod text_safety;

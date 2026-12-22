@@ -181,6 +181,44 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(rig.desktop.field, "Цю ")
     }
 
+    /// Most words are spelled alike on both Cyrillic layouts or are words of the other language:
+    /// the layout follows the sentence, and the words before are corrected with it.
+    func testRussianTypedOnUkrainianLayoutIsFixedToItsFirstWord() {
+        for (sentences, meant, start) in [(Array(Self.russian.prefix(3)) + ["ты уже дома", "мы были там вчера", "как там твои дела"], "xkb:ru", "xkb:ua"),
+                                          (Array(Self.ukrainian.prefix(3)) + ["ти вже вдома", "ми були там вчора"], "xkb:ua", "xkb:ru")] {
+            let (score, failures) = run(sentences, meaning: meant, startingIn: start)
+            XCTAssertEqual(failures, [], "\(score)")
+        }
+    }
+
+    func testTheLayoutFollowsWithoutAnEdit() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.userSelects(2)
+        rig.engine.queue.sync { rig.engine.sourceChanged() }
+        rig.click()
+        rig.type("как там дела ", meaning: rig.layout("xkb:ru"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "как там дела ")
+        XCTAssertEqual(rig.desktop.currentIndex(), 1)
+        XCTAssertEqual(rig.engine.corrections, 0)
+    }
+
+    func testShiftUndoesTheEarlierWordsToo() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.userSelects(2)
+        rig.engine.queue.sync { rig.engine.sourceChanged() }
+        rig.click()
+        rig.type("ты этого ", meaning: rig.layout("xkb:ru"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ты этого ")
+        rig.tapShift()
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ті єтого ")
+        XCTAssertEqual(rig.desktop.currentIndex(), 2)
+    }
+
     func testFailedLayoutSwitchLeavesTheWordAsTyped() {
         let rig = TypingRig()
         var random = SystemRandomNumberGenerator()

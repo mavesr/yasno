@@ -40,7 +40,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use serde_json::{json, Map, Value};
 use yasno_core::diagnostics::{State as DiagnosticState, SECRET};
 use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer, NOT_CHECKED};
-use yasno_core::typing::Check;
+use yasno_core::typing::{Check, Decision};
 use yasno_core::{Detector, KeyboardLayout};
 
 use settings::Settings;
@@ -295,7 +295,7 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                     None => (None, Some("layout not known")),
                     Some(r) if !detector.may_correct(&r) => (None, Some("dictionaries see no other layout")),
                     Some(r) => match detector.correction(&r, &job.check.context) {
-                        Some(s) => (Some((s.replacement, s.target.id.clone())), None),
+                        Some(s) => (Some(Decision::new(job.check.version, s)), None),
                         None => (None, Some("no correction")),
                     },
                 }

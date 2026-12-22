@@ -824,7 +824,7 @@ public final class Detector {
     private func liveTargets(_ layouts: [KeyboardLayout], word: String, source: KeyboardLayout) -> [KeyboardLayout] {
         var layouts = layouts
         // услу… starts услугами: on the Ukrainian layout, as on the Russian one, it is not Ecke.
-        if let other = counterpart(of: source, layouts: layouts), let read = source.convert(word, to: other),
+        if word.count >= 4, let other = counterpart(of: source, layouts: layouts), let read = source.convert(word, to: other),
            isNativePrefix(read, languages: other.languages) {
             layouts = layouts.filter { Self.isCyrillic($0) }
         }

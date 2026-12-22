@@ -55,7 +55,8 @@ struct AccessibleEditor {
         if mode != attribute { result = AXUIElementSetAttributeValue(app, mode, kCFBooleanTrue) }
         Trace.correction.info("web fields pid=\(pid) \(mode as String, privacy: .public) result=\(result.rawValue)")
         // The shell may report an error even though it switched modes; only no answer at all
-        // leaves it unknown. Chrome asked 0.1 s after its start kept its fields hidden for good.
+        // leaves it unknown. Chrome asked right after its start kept its fields
+        // hidden for good, because it was never told the attribute it knows.
         guard result != .cannotComplete else { return false }
         preparedLock.lock(); prepared[pid] = mode; preparedLock.unlock()
         return true

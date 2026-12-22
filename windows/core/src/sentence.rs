@@ -10,7 +10,7 @@ use crate::detector::{everyday_word_score, Detector, Lead, Query, Suggestion};
 use crate::language::Language;
 use crate::layout::KeyboardLayout;
 use crate::policy::CorrectionRequest;
-use crate::word_text::{canonical, core_and_suffix, is_orthographic_word};
+use crate::word_text::{canonical, core_and_suffix, is_apostrophe, is_orthographic_word};
 
 /// The sentence evidence that switches the layout, in natural logarithms of the odds.
 const SENTENCE_SWITCH: f64 = 5.0;
@@ -34,6 +34,13 @@ const LEAD_LENGTH: usize = 48;
 
 fn capped(odds: f64) -> f64 { odds.clamp(-WORD_LIMIT, WORD_LIMIT) }
 fn ends_sentence(word: &str) -> bool { word.ends_with(['.', '!', '?']) }
+
+/// Letters, and a comma after them. Applications turn other signs into something else (:) into a
+/// picture, -- into a dash), and a word erased by count must still be what was typed.
+fn is_plain(word: &str) -> bool {
+    let core = word.strip_suffix([',', ';', ':']).unwrap_or(word);
+    !core.is_empty() && core.chars().all(|c| is_letter(c) || is_number(c) || is_apostrophe(c))
+}
 
 struct Reading<'w> { core: &'w str, other: String, suffix: &'w str }
 
@@ -129,7 +136,7 @@ impl Detector {
             let start = body.char_indices().rev().take_while(|&(_, c)| !is_whitespace(c)).last().map_or(body.len(), |(i, _)| i);
             let word = &body[start..];
             length += count(word) + gap.len();
-            if gap.is_empty() || word.is_empty() || ends_sentence(word) || length > LEAD_LENGTH { break; }
+            if gap.is_empty() || !is_plain(word) || length > LEAD_LENGTH { break; }
             pieces.insert(0, (format!("{word}{gap}"), self.read(word, r, suggestion.target) + gap));
             rest = &body[..start];
         }

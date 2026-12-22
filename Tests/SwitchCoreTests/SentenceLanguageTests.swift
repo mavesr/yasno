@@ -96,6 +96,9 @@ final class SentenceLanguageTests: XCTestCase {
         XCTAssertEqual(correct("этого", run: "не ", context: "ти не ")?.lead ?? "", "")
         let sentence = try XCTUnwrap(correct("знаешь", run: "Ти кто. ти не ", context: "Ти кто. ти не "))
         XCTAssertEqual([sentence.lead, sentence.leadReplacement, sentence.replacement], ["ти не ", "ты не ", "знаешь"])
+        // Applications turn a smile into a picture: nothing is erased across it.
+        let smile = try XCTUnwrap(correct("знаешь", run: "ти :) ти не ", context: "ти :) ти не "))
+        XCTAssertEqual(smile.lead, "ти не ")
         // An exception stays as typed.
         XCTAssertEqual(correct("знаешь", run: "ти не ", context: "ти не ", ignored: ["ти"])?.lead, "")
     }

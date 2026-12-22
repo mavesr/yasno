@@ -108,7 +108,7 @@ extension Detector {
             let gap = rest.reversed().prefix(while: { $0 == " " }).count
             let body = rest.dropLast(gap)
             let word = String(body.suffix(body.reversed().prefix(while: { !$0.isWhitespace }).count))
-            guard gap > 0, let last = word.last, !".!?".contains(last),
+            guard gap > 0, Self.isPlain(word),
                   run.count - rest.count + word.count + gap <= Self.leadLength else { break }
             let space = String(repeating: " ", count: gap)
             pieces.insert((word + space, read(word, request: request, target: suggestion.target) + space), at: 0)
@@ -119,6 +119,13 @@ extension Detector {
         result.lead = pieces[first...].map(\.typed).joined()
         result.leadReplacement = pieces[first...].map(\.read).joined()
         return result
+    }
+
+    /// Letters, and a comma after them. Applications turn other signs into something else (:) into a
+    /// picture, -- into a dash), and a word erased by count must still be what was typed.
+    private static func isPlain(_ word: String) -> Bool {
+        let core = word.last.map { ",;:".contains($0) } == true ? word.dropLast() : word[...]
+        return !core.isEmpty && core.allSatisfy { $0.isLetter || $0.isNumber || WordText.apostrophes.contains($0) }
     }
 
     private func read(_ word: String, request: CorrectionRequest, target: KeyboardLayout) -> String {

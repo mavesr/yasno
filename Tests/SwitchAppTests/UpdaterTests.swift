@@ -92,4 +92,45 @@ final class UpdaterTests: XCTestCase {
         XCTAssertThrowsError(try Updater.checkLocation(URL(fileURLWithPath: "/private/var/folders/x/AppTranslocation/1/d/Ясно.app")))
         XCTAssertThrowsError(try Updater.checkLocation(URL(fileURLWithPath: "/usr/bin/true")))
     }
+
+    /// 0.2.33: a self-update left the old copy hung. AppKit waits for shutdown in a nested event
+    /// loop, shutdown answers on the main queue, and the update quits from a main-actor task.
+    @MainActor func testQuittingAfterAnUpdateLetsShutdownAnswer() {
+        /// What `NSApp.terminate` does with `.terminateLater`, with `AppModel.shutdown` answering.
+        func quit(within limit: TimeInterval) -> Bool {
+            var answered = false
+            DispatchQueue.global().async { DispatchQueue.main.async { answered = true } }
+            let end = Date().addingTimeInterval(limit)
+            while !answered, Date() < end { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
+            return answered
+        }
+        let direct = expectation(description: "direct"), outside = expectation(description: "outside")
+        Task { @MainActor in
+            XCTAssertFalse(quit(within: 0.5), "a nested loop now drains the main queue: outsideMainQueue is no longer needed")
+            direct.fulfill()
+        }
+        wait(for: [direct], timeout: 5)
+        Task { @MainActor in
+            Updater.outsideMainQueue {
+                XCTAssertTrue(quit(within: 3))
+                outside.fulfill()
+            }
+        }
+        wait(for: [outside], timeout: 5)
+    }
+
+    func testRelaunchEndsACopyThatDoesNotQuit() throws {
+        let stuck = Process()
+        stuck.executableURL = URL(fileURLWithPath: "/bin/sh")
+        stuck.arguments = ["-c", "trap '' TERM; while :; do /bin/sleep 0.1; done"]
+        try stuck.run()
+        defer { if stuck.isRunning { kill(stuck.processIdentifier, SIGKILL) } }
+        // The path does not exist, so nothing opens at the end.
+        let started = Date()
+        XCTAssertFalse(Updater.run("/bin/sh", Updater.relaunchArguments(pid: stuck.processIdentifier, path: "/nonexistent/Ясно.app",
+                                                                        quiet: true, limit: 1)))
+        XCTAssertGreaterThan(Date().timeIntervalSince(started), 0.7)
+        stuck.waitUntilExit()
+        XCTAssertEqual(stuck.terminationReason, .uncaughtSignal)
+    }
 }

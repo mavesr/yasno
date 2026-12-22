@@ -39,6 +39,9 @@ import os
     private var wakeObserver: NSObjectProtocol?
     /// Called on main after the new copy is in place; the application quits and is reopened.
     var onInstalled: (() -> Void)?
+    /// The daily check installs in the background: the new copy opens without its window and
+    /// leaves the application being typed into in front.
+    private var quiet = false
 
     init(bundle: Bundle = .main) {
         automatic = UserDefaults.standard.object(forKey: "automaticUpdates") as? Bool ?? true
@@ -111,6 +114,7 @@ import os
     func check(automatic: Bool = false) {
         guard let repository, !busy else { return }
         busy = true
+        quiet = automatic
         message = "Проверка обновлений…"
         Task { [weak self] in
             let result: Result<Release?, UpdateError>
@@ -327,13 +331,39 @@ import os
         // The helper outlives this process, waits for it to quit, then opens the new copy.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "while /bin/kill -0 \"$0\" 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$1\"",
-                             String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        process.arguments = Self.relaunchArguments(pid: ProcessInfo.processInfo.processIdentifier,
+                                                   path: Bundle.main.bundlePath, quiet: quiet)
         do { try process.run() } catch {
             message = "Обновление установлено. Перезапустите Ясно."
             return
         }
-        onInstalled?()
+        Self.outsideMainQueue { [weak self] in MainActor.assumeIsolated { self?.onInstalled?() } }
+    }
+
+    /// Runs `action` from the run loop, not from a block of the main queue.
+    ///
+    /// Quitting waits in a nested event loop until shutdown answers, and shutdown answers on the
+    /// main queue. A nested loop never drains that queue while one of its blocks is still running,
+    /// and a main-actor task is such a block: quitting from it waited for ever, with corrections
+    /// already switched off.
+    nonisolated static func outsideMainQueue(_ action: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.common], block: action)
+    }
+
+    /// `sh` arguments that open `path` once `pid` has quit. A copy that has not quit in `limit`
+    /// seconds is stuck (its own replacement is already installed) and is ended.
+    nonisolated static func relaunchArguments(pid: Int32, path: String, quiet: Bool, limit: Int = 20) -> [String] {
+        let script = """
+        tries=0
+        while /bin/kill -0 "$0" 2>/dev/null; do
+            tries=$((tries + 1))
+            if [ "$tries" -eq "$2" ]; then /bin/kill -9 "$0"; fi
+            /bin/sleep 0.2
+        done
+        if [ "$3" = quiet ]; then exec /usr/bin/open -g "$1" --args --background; fi
+        exec /usr/bin/open "$1"
+        """
+        return ["-c", script, String(pid), path, String(limit * 5), quiet ? "quiet" : "window"]
     }
 
     nonisolated static func describe(_ error: UpdateError) -> String {

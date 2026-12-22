@@ -82,7 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onStateChange?()
         let event = NSAppleEventManager.shared().currentAppleEvent
         let launchKind = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue
-        let backgroundLaunch = event?.eventID == kAEOpenApplication &&
+        // "--background": reopened by the updater after a daily update.
+        let backgroundLaunch = CommandLine.arguments.contains("--background") || event?.eventID == kAEOpenApplication &&
             (launchKind == keyAELaunchedAsLogInItem || launchKind == keyAELaunchedAsServiceItem)
         if !backgroundLaunch || !model.accessibility || !model.inputMonitoring { showWindow() }
     }

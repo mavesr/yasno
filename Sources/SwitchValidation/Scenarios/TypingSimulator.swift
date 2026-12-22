@@ -47,40 +47,51 @@ final class TypingSimulator {
         var active = start
         var preferred = initialPreference
         var token = "", tokenStart = 0, liveConverted = false
+        /// The words typed before the token on the active layout, as KeyboardMonitor keeps them.
+        var run = ""
         var edits: [Edit] = []
 
         func decide(whileTyping: Bool) {
             let request = CorrectionRequest(text: token, source: active, layouts: layouts, ignored: ignored,
                                             preferredTargetID: preferred, correctSpelling: correctSpelling,
-                                            whileTyping: whileTyping, liveConverted: liveConverted)
+                                            whileTyping: whileTyping, liveConverted: liveConverted, run: run)
             guard detector.mayCorrect(request) else { return }
             // AppModel refuses a token that continues existing text to its left.
             if tokenStart > 0, !TextSafety.hasLeftBoundary(String(field[tokenStart - 1])) { return }
             var context = String(field[..<tokenStart])
             while context.utf16.count > 256 { context.removeFirst() }
             guard let suggestion = detector.correction(request, context: context) else { return }
-            let tokenCount = token.count
-            guard tokenStart + tokenCount <= field.count else { return }
-            field.replaceSubrange(tokenStart..<(tokenStart + tokenCount), with: Array(suggestion.replacement))
-            edits.append(Edit(original: token, replacement: suggestion.replacement, live: whileTyping))
+            let tokenCount = token.count, start = tokenStart - suggestion.lead.count
+            guard tokenStart + tokenCount <= field.count, start >= 0 else { return }
+            if suggestion.changesText {
+                let original = suggestion.lead + token, replacement = suggestion.leadReplacement + suggestion.replacement
+                field.replaceSubrange(start..<(tokenStart + tokenCount), with: Array(replacement))
+                tokenStart = start + suggestion.leadReplacement.count
+                edits.append(Edit(original: original, replacement: replacement, live: whileTyping))
+            }
+            if active.id != suggestion.target.id { run = "" }
             active = suggestion.target
-            if whileTyping { token = suggestion.replacement; liveConverted = true }
+            token = suggestion.replacement
+            if whileTyping { liveConverted = true }
         }
 
         for step in steps {
             switch step {
             case .ensure(let id):
                 guard token.isEmpty, active.id != id, let layout = layouts.first(where: { $0.id == id }) else { continue }
-                active = layout
+                active = layout; run = ""
                 // AppModel.sourceChanged: a manual Cyrillic choice becomes the preference.
                 if layout.languages.contains(where: { $0 == .russian || $0 == .ukrainian }) { preferred = layout.id }
             case .space:
                 field.append(" ")
+                let layout = active.id
                 if !token.isEmpty { decide(whileTyping: false) }
+                // A word replaced after its Space is not one typed on the new layout.
+                run += active.id == layout ? token + " " : ""
                 token = ""; liveConverted = false
             case .key(let stroke):
                 guard let glyph = active.character(key: stroke.key, shift: stroke.shift) else {
-                    token = ""; liveConverted = false; continue
+                    token = ""; run = ""; liveConverted = false; continue
                 }
                 if token.isEmpty { tokenStart = field.count; liveConverted = false }
                 field.append(contentsOf: glyph)

@@ -10,6 +10,8 @@ extension Detector {
     /// The same once a word alone was found to belong to the other layout: enough to read the
     /// words before it the same way.
     static let sentenceLead = -1.0
+    /// What the words before must say at least for a word to be changed because of them.
+    private static let sentenceHint = 1.0
     /// What one word may add: a sentence is not settled by a single unusual one.
     private static let wordLimit = 6.0
     /// What all the sentences before this one may add: below `sentenceSwitch`.
@@ -90,7 +92,10 @@ extension Detector {
         }
         // A word only the typed layout knows stays: a name, or a quoted word.
         guard total >= Self.sentenceSwitch, other > Self.unknownWeight || native <= Self.unknownWeight else { return own }
-        if let own, !Self.isCyrillic(own.target), other <= Self.unknownWeight { return own }
+        // Ру is He before it is a Ukrainian ру: only the words before it can say otherwise.
+        if let own, !Self.isCyrillic(own.target), other <= Self.unknownWeight || before < Self.sentenceSwitch { return own }
+        // Alone a rarer word may as well be a slip in the typed language: ид is из rather than ід.
+        if current.other != current.core, before < Self.sentenceHint, other < Self.everydayWeight { return own }
         var text = current.other
         if other <= Self.unknownWeight, request.correctSpelling,
            let fixed = suggestSpelling(text, source: target, layouts: [target], ignored: request.ignored,

@@ -17,6 +17,8 @@ const SENTENCE_SWITCH: f64 = 5.0;
 /// The same once a word alone was found to belong to the other layout: enough to read the
 /// words before it the same way.
 const SENTENCE_LEAD: f64 = -1.0;
+/// What the words before must say at least for a word to be changed because of them.
+const SENTENCE_HINT: f64 = 1.0;
 /// What one word may add: a sentence is not settled by a single unusual one.
 const WORD_LIMIT: f64 = 6.0;
 /// What all the sentences before this one may add: below `SENTENCE_SWITCH`.
@@ -114,7 +116,10 @@ impl Detector {
         }
         // A word only the typed layout knows stays: a name, or a quoted word.
         if total < SENTENCE_SWITCH || (other <= UNKNOWN_WEIGHT && native > UNKNOWN_WEIGHT) { return own; }
-        if other <= UNKNOWN_WEIGHT && own.as_ref().is_some_and(|o| !o.target.is_cyrillic()) { return own; }
+        // Ру is He before it is a Ukrainian ру: only the words before it can say otherwise.
+        if (other <= UNKNOWN_WEIGHT || before < SENTENCE_SWITCH) && own.as_ref().is_some_and(|o| !o.target.is_cyrillic()) { return own; }
+        // Alone a rarer word may as well be a slip in the typed language: ид is из rather than ід.
+        if current.other != current.core && before < SENTENCE_HINT && other < EVERYDAY_WEIGHT { return own; }
         let mut text = current.other;
         if other <= UNKNOWN_WEIGHT && r.correct_spelling {
             let q = Query { ignored: &r.ignored, preferred: Some(&target.id), context };

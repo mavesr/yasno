@@ -5,6 +5,17 @@ public struct Suggestion {
     public let replacement: String
     public let target: KeyboardLayout
     public let score: Double
+    /// Words typed before this one that the same edit corrects, with the spaces after them.
+    public var lead = ""
+    public var leadReplacement = ""
+
+    init(original: String, replacement: String, target: KeyboardLayout, score: Double) {
+        self.original = original; self.replacement = replacement; self.target = target; self.score = score
+    }
+    /// The text is right in the new layout too: only the layout changes.
+    public var changesText: Bool { lead + original != leadReplacement + replacement }
+    /// Only the word itself is corrected.
+    public mutating func dropLead() { lead = ""; leadReplacement = "" }
 }
 
 /// Immutable frequency dictionaries. All analysis happens locally, off the event-tap thread.
@@ -810,7 +821,13 @@ public final class Detector {
     /// only once it is complete: a correct Ukrainian form the frequency list lacks (Включіть)
     /// starts like a Russian word (Включит, Включи). Ukrainian typed on the Russian layout
     /// (памъять) still switches early.
-    private func liveTargets(_ layouts: [KeyboardLayout], source: KeyboardLayout) -> [KeyboardLayout] {
+    private func liveTargets(_ layouts: [KeyboardLayout], word: String, source: KeyboardLayout) -> [KeyboardLayout] {
+        var layouts = layouts
+        // услу… starts услугами: on the Ukrainian layout, as on the Russian one, it is not Ecke.
+        if word.count >= 4, let other = counterpart(of: source, layouts: layouts), let read = source.convert(word, to: other),
+           isNativePrefix(read, languages: other.languages) {
+            layouts = layouts.filter { Self.isCyrillic($0) }
+        }
         guard source.languages.contains(.ukrainian) else { return layouts }
         return layouts.filter { !$0.languages.contains(.russian) }
     }
@@ -818,7 +835,7 @@ public final class Detector {
     public func suggestWhileTyping(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                    ignored: Set<String> = [], preferredTargetID: String? = nil,
                                    context: String = "", spellingAware: Bool = false) -> Suggestion? {
-        let layouts = liveTargets(layouts, source: source)
+        let layouts = liveTargets(layouts, word: word, source: source)
         guard word.count >= 4, !ignored.contains(word.lowercased()) else { return nil }
         guard !isNativePrefix(word, languages: source.languages), !isExceptionPrefix(word, ignored: ignored) else { return nil }
         if let address = suggestAddress(word, source: source, layouts: layouts) {
@@ -852,7 +869,7 @@ public final class Detector {
 
     public func maySuggestWhileTyping(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                       ignored: Set<String> = [], spellingAware: Bool = false) -> Bool {
-        let layouts = liveTargets(layouts, source: source)
+        let layouts = liveTargets(layouts, word: word, source: source)
         guard word.count >= 4, !ignored.contains(word.lowercased()),
               !isNativePrefix(word, languages: source.languages), !isExceptionPrefix(word, ignored: ignored) else { return false }
         if let address = suggestAddress(word, source: source, layouts: layouts) {
@@ -933,7 +950,7 @@ public final class Detector {
     public func suggestAfterPause(_ word: String, source: KeyboardLayout, layouts: [KeyboardLayout],
                                   ignored: Set<String> = [], preferredTargetID: String? = nil,
                                   context: String = "", spellingAware: Bool = false) -> Suggestion? {
-        let layouts = liveTargets(layouts, source: source)
+        let layouts = liveTargets(layouts, word: word, source: source)
         guard word.count >= 2, !ignored.contains(word.lowercased()),
               !isNativePrefix(word, languages: source.languages), !isExceptionPrefix(word, ignored: ignored) else { return nil }
         // As while typing: a bare name.tld may be the start of a word (зароютс → pfhj.nc).

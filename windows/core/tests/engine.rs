@@ -10,6 +10,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
+use yasno_core::typing::Decision;
 use yasno_core::engine::{vk, Answer, Context, Effect, Engine, Output, RawKey, Source, Timer};
 use yasno_core::{layouts, CorrectionRequest, Detector, KeyboardLayout};
 
@@ -213,7 +214,7 @@ impl Sim {
         let correction = check.request(&all, &HashSet::new(), preferred.as_deref(), true)
             .filter(|r: &CorrectionRequest| self.detector.may_correct(r))
             .and_then(|r| self.detector.correction(&r, &check.context))
-            .map(|s| (s.replacement, s.target.id.clone()));
+            .map(|s| Decision::new(check.version, s));
         let reason = correction.is_none().then_some("no correction");
         self.posted.push_back(Posted::Answer(Answer { version: check.version, gated, correction, reason }));
     }
@@ -310,6 +311,86 @@ fn the_layout_follows_the_correction() {
     let (text, sim) = Sim::new(standard(), US, "ghbdtn vbh ", false).run_slowly();
     assert_eq!(text, "привет мир ");
     assert_eq!(sim.app.layout, RU);
+}
+
+/// The shell watches the mouse only while this says so: a click must never be missed while it
+/// could leave a known word, held keys or a Shift tap behind.
+#[test]
+fn clicks_matter_only_while_something_is_known_about_the_caret() {
+    let us = layouts::us();
+    let ctx = |now| Context { now, layout: Some(US) };
+    let press = |e: &mut Engine, text: &str, now: u64| for k in keys(text, &us, false) { e.key(k, Source::User, ctx(now)); };
+    let mut engine = Engine::new(Arc::new(standard()));
+    assert!(!engine.follows_clicks());
+    press(&mut engine, "gh", 10);
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(!engine.follows_clicks());
+
+    // Shift held: Shift+click is no tap.
+    engine.key(key(vk::LSHIFT, LSHIFT_SCAN, true), Source::User, ctx(20));
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(engine.follows_clicks());
+    engine.key(key(vk::LSHIFT, LSHIFT_SCAN, false), Source::User, ctx(30));
+    assert!(!engine.follows_clicks());
+
+    // A finished word is held for its check; the context after it is known too.
+    press(&mut engine, "hello ", 40);
+    assert!(engine.follows_clicks());
+    engine.caret_moved();
+    assert!(engine.follows_clicks(), "keys are held until the check is answered");
+
+    engine.set_enabled(false, ctx(50));
+    press(&mut engine, "hello", 60);
+    assert!(!engine.follows_clicks(), "paused or an excluded application");
+}
+
+/// A search box that highlights a suggestion after every key: Windows reports the focus on the
+/// suggestion each time (Edge, checked with `yasno.exe --self-test`).
+#[test]
+fn a_word_survives_the_suggestions_highlighted_under_the_field() {
+    for (typed, meant) in [("ghbdtn rfr ltkf ", "привет как дела "), ("hello world ", "hello world ")] {
+        for late in [false, true] {
+            let mut sim = Sim::new(standard(), US, typed, false);
+            while !sim.user.is_empty() {
+                sim.now += 5;
+                sim.press();
+                sim.deliver_one();
+                let doubted = sim.engine.doubt_focus();
+                if late {
+                    // The detector answers first; the answer waits for the word on the field.
+                    let before = sim.engine.corrections;
+                    for _ in 0..20 { sim.ui_one(); sim.worker_one(); }
+                    assert!(!doubted || sim.engine.corrections == before, "edited before the field is known");
+                }
+                let layout = sim.app.layout.clone();
+                sim.engine.focus_kept(Context { now: sim.now, layout: Some(&layout) });
+                sim.post_effects();
+                sim.settle();
+            }
+            assert_eq!(sim.finish().0, meant, "late: {late}");
+        }
+    }
+}
+
+#[test]
+fn nothing_is_edited_until_it_is_known_where_the_focus_went() {
+    let mut sim = Sim::new(standard(), US, "ghb", false);
+    let step = |sim: &mut Sim| { sim.now += 5; sim.press(); sim.settle(); };
+    while !sim.user.is_empty() { step(&mut sim); }
+    assert!(sim.engine.doubt_focus());
+    let version = sim.engine.typing.version();
+    let ctx = Context { now: sim.now, layout: Some(US) };
+    sim.engine.answer(Answer { version, gated: false, correction: Some(Decision { version, replacement: "при".into(), target_id: RU.into(), lead: None }), reason: None }, ctx);
+    assert!(sim.engine.take_effects().iter().all(|e| !matches!(e, Effect::Send(_))), "no edit in a field nobody knows");
+    // It was another field: the word and the answer are gone.
+    sim.engine.focus_changed(ctx);
+    assert!(sim.engine.take_effects().iter().all(|e| !matches!(e, Effect::Send(_))));
+    assert_eq!(sim.engine.corrections, 0);
+    assert!(!sim.engine.follows_clicks());
+    // With no word there is nothing to keep: the focus change counts at once.
+    assert!(!sim.engine.doubt_focus());
 }
 
 /// The sentences used for timing tests: what the user means, in which language, and the

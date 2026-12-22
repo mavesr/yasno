@@ -25,6 +25,14 @@ int yl_poll(const int *fds, int count, int timeout_ms, int *ready);
 int yl_pipe(int fds[2]);
 int yl_access_ok(const char *path, int write);
 int yl_keys_down(int fd);
+/* Marks in down[code] (YL_KEYS entries) the keys the device has down; others are left as they are. */
+enum { YL_KEYS = 0x300 };
+int yl_key_state(int fd, uint8_t *down);
+/* Only clicks and the wheel are delivered from this descriptor: no motion, no touch positions. */
+int yl_mask_motion(int fd);
+/* A descriptor that becomes readable when a device node appears, goes or changes its permissions. */
+int yl_watch_devices(void);
+void yl_drain(int fd);
 
 /* ---- XKB tables (xkb.c) ---- */
 /* Fills text[position] (position = mac key | 0x100 shift | 0x200 caps) as UTF-8, 8 bytes each,

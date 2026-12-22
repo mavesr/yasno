@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -21,7 +21,8 @@ static PASSWORD: AtomicIsize = AtomicIsize::new(0);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 const WM_PREPARE: u32 = WM_APP + 40;
 const WM_STATE: u32 = WM_APP + 41;
-/// wparam: 1 start diagnostics, 0 stop them, 2 focus the password field, 3 the plain one.
+/// wparam: 1 start diagnostics, 0 stop them, 2 focus the password field, 3 the plain one,
+/// 4 take the keyboard hook away, as Windows does to a hook that answered too late.
 const WM_DIAGNOSE: u32 = WM_APP + 42;
 static STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -89,14 +90,15 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     let _ = a.diagnostics.send(super::diagnostics::Command::Start { versions, session });
                 }); }
                 0 => { with_app(|a| { let _ = a.diagnostics.send(super::diagnostics::Command::Stop { send: false, why: "self-test" }); }); }
+                4 => { with_app(|a| { UnhookWindowsHookEx(a.keyboard_hook as HHOOK); }); }
                 2 => { SetFocus(PASSWORD.load(Ordering::SeqCst) as HWND); }
                 _ => { SetFocus(EDIT.load(Ordering::SeqCst) as HWND); }
             }
             0
         }
         WM_STATE => {
-            let state = with_app(|a| format!("status={:?} monitoring={} corrections={} detail={:?} diagnostics={}",
-                                             a.status(), a.monitoring(), a.corrections(), a.detail,
+            let state = with_app(|a| format!("status={:?} monitoring={} corrections={} detail={:?} mouse={} diagnostics={}",
+                                             a.status(), a.monitoring(), a.corrections(), a.detail, a.mouse_hook != 0,
                                              a.diagnostic.enabled)).unwrap_or_default();
             if let Ok(mut s) = STATE.lock() { *s = state; }
             0
@@ -202,6 +204,12 @@ pub fn drive() -> (String, bool) {
                                case.keys, got, if pass { String::new() } else { format!(" (expected {:?})", case.expected) });
         }
     }
+    let (browser, pass) = browser_case(window);
+    report += &browser;
+    ok &= pass;
+    let (hooks, pass) = hook_cases(window);
+    report += &hooks;
+    ok &= pass;
     let (diagnostics, pass) = diagnostics_case(window);
     report += &diagnostics;
     ok &= pass;
@@ -220,6 +228,139 @@ fn wait_for(window: HWND, diagnostics: bool) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     false
+}
+
+/// A page with a plain field and a search box as Slack, address forms and many sites draw it: the
+/// list under it is rebuilt after every key and its first line highlighted, and the browser tells
+/// Accessibility that the focus is on that line. The title shows what the fields hold.
+const PAGE: &str = r#"<!doctype html><meta charset="utf-8"><title>text:||</title>
+<input id="a" autofocus><input id="q" role="combobox" aria-expanded="true" aria-controls="l" aria-autocomplete="list">
+<ul id="l" role="listbox"></ul><script>
+let n = 0; const a = document.getElementById("a"), q = document.getElementById("q"), l = document.getElementById("l");
+const show = () => { document.title = "text:" + a.value + "|" + q.value + "|"; };
+a.oninput = show;
+q.oninput = () => {
+  n++; show();
+  l.innerHTML = [0, 1, 2].map(i => `<li role="option" id="o${n}_${i}" aria-selected="${i == 0}">line ${n} ${i}</li>`).join("");
+  q.setAttribute("aria-activedescendant", `o${n}_0`);
+};
+</script>"#;
+
+fn front_title() -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(GetForegroundWindow(), buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The same words in a real browser, Edge. Skipped where it is not installed.
+fn browser_case(window: HWND) -> (String, bool) {
+    let edge = ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(|v| std::env::var(v).ok())
+        .map(|p| std::path::PathBuf::from(p).join("Microsoft/Edge/Application/msedge.exe")).find(|p| p.exists());
+    let Some(edge) = edge else { return ("SKIP browser: no Edge\n".into(), true) };
+    let folder = std::env::temp_dir().join(format!("yasno-self-test-{}", std::process::id()));
+    let page = folder.join("page.html");
+    if std::fs::create_dir_all(&folder).and_then(|_| std::fs::write(&page, PAGE)).is_err() {
+        return ("SKIP browser: no temporary folder\n".into(), true);
+    }
+    let started = std::process::Command::new(edge)
+        .arg(format!("--user-data-dir={}", folder.join("profile").display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--disable-sync"])
+        .arg(format!("--app=file:///{}", page.display().to_string().replace('\\', "/"))).spawn();
+    let Ok(mut edge) = started else { return ("SKIP browser: Edge does not start\n".into(), true) };
+    for _ in 0..200 { if front_title().starts_with("text:") { break; } std::thread::sleep(Duration::from_millis(100)); }
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut report = String::new();
+    let mut ok = true;
+    let mut before = String::new();
+    // Tab goes from the plain field to the search box.
+    for (name, keys, expected) in [("plain field", "ghbdtn rfr ltkf ", "привет как дела "), ("search box with suggestions", "ghbdtn rfr ltkf ", "привет как дела ")] {
+        if !before.is_empty() { press(&[key(0x0F, false), key(0x0F, true)], 40); std::thread::sleep(Duration::from_millis(500)); }
+        // The words are typed in the English layout: the last correction left the Russian one.
+        unsafe {
+            let front = GetForegroundWindow();
+            PostMessageW(front, WM_INPUTLANGCHANGEREQUEST, 0, hkl_of(US) as LPARAM);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        press(&strokes(keys, false), 60);
+        std::thread::sleep(Duration::from_millis(1500));
+        let title = front_title();
+        let want = format!("text:{before}{expected}|");
+        let pass = title.starts_with(&want);
+        ok &= pass;
+        report += &format!("{} browser: {name} {:?} -> {title:?}{}\n", if pass { "PASS" } else { "FAIL" }, keys,
+                           if pass { String::new() } else { format!(" (expected {want:?}) {}", state(window)) });
+        before = title.trim_start_matches("text:").split('|').next().unwrap_or("").to_string() + "|";
+    }
+    unsafe { PostMessageW(GetForegroundWindow(), WM_CLOSE, 0, 0); }
+    std::thread::sleep(Duration::from_millis(1500));
+    let _ = edge.kill();
+    let _ = edge.wait();
+    let _ = std::fs::remove_dir_all(&folder);
+    (report, ok)
+}
+
+/// A left click in the empty part of the field: the caret goes to the end of the text.
+fn click() -> String {
+    let edit = EDIT.load(Ordering::SeqCst) as HWND;
+    let mouse = |flags: u32| INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT {
+        dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } } };
+    let mut sent = 0;
+    unsafe {
+        let mut place: RECT = std::mem::zeroed();
+        GetWindowRect(edit, &mut place);
+        let moved = SetCursorPos(place.right - 60, place.bottom - 40);
+        std::thread::sleep(Duration::from_millis(100));
+        for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+            sent += SendInput(1, &mouse(flags), std::mem::size_of::<INPUT>() as i32);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let mut at: POINT = std::mem::zeroed();
+        GetCursorPos(&mut at);
+        std::thread::sleep(Duration::from_millis(300));
+        format!("moved {moved}, sent {sent} of 2, pointer {},{} in {},{}..{},{}", at.x, at.y, place.left, place.top, place.right, place.bottom)
+    }
+}
+
+/// The mouse is watched only while a click matters, and a keyboard hook that Windows took away
+/// comes back by itself.
+fn hook_cases(window: HWND) -> (String, bool) {
+    let mut report = String::new();
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool, detail: String| {
+        ok &= pass;
+        report += &format!("{} hooks: {name}{}\n", if pass { "PASS" } else { "FAIL" }, if pass { String::new() } else { format!(" ({detail})") });
+    };
+    let start = || {
+        unsafe { SendMessageW(window, WM_PREPARE, 0, hkl_of(US) as LPARAM); }
+        std::thread::sleep(Duration::from_millis(400));
+    };
+    let watches_mouse = || state(window).contains("mouse=true");
+
+    start();
+    press(&strokes("hello", false), 40);
+    std::thread::sleep(Duration::from_millis(200));
+    check("the mouse is watched in a word", watches_mouse(), state(window));
+    let clicked = click();
+    check("and no more after a click", !watches_mouse(), format!("{} {clicked}", state(window)));
+    // A Shift tap switches the word at the caret; after a click it is not known.
+    press(&strokes("⇧", false), 40);
+    std::thread::sleep(Duration::from_millis(500));
+    check("a click ends the word", text() == "hello", format!("{:?}", text()));
+
+    start();
+    unsafe { SendMessageW(window, WM_DIAGNOSE, 4, 0); }
+    // The check every 5 s sees that keys went down and the hook was not called. The first one
+    // after the loss may still have been called before it.
+    for round in 0..2 {
+        press(&strokes("ghbdtn ", false), 40);
+        if round == 0 { check("without the hook a word stays", text() == "ghbdtn ", format!("{:?}", text())); }
+        std::thread::sleep(Duration::from_millis(5600));
+    }
+    start();
+    press(&strokes("ghbdtn ", false), 40);
+    std::thread::sleep(Duration::from_millis(1500));
+    check("the hook comes back by itself", text() == "привет ", format!("{:?} {}", text(), state(window)));
+    (report, ok)
 }
 
 /// A diagnostic session on this desktop: a word in the plain field is recorded with what

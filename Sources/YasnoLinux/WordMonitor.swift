@@ -15,6 +15,8 @@ public final class WordMonitor {
         public var physicalKeys: [KeyboardLayout.KeyStroke]? = nil
         /// The text typed before the word in this field, as the text before the caret is on the Mac.
         public var context = ""
+        /// The end of `context` that was typed on this layout, key by key.
+        public var run = ""
     }
 
     var onToken: ((Token) -> Void)?
@@ -35,7 +37,10 @@ public final class WordMonitor {
     private(set) var token = ""
     /// What was typed in this field before the word: the words finished since the last click,
     /// application change or caret move, with corrections applied. Up to `contextLimit` characters.
-    private(set) var context = ""
+    private(set) var context = "" { didSet { if context.isEmpty { runCount = 0 } } }
+    /// How many characters at its end were typed on the current layout and not replaced since.
+    private var runCount = 0
+    private var run: String { String(context.suffix(runCount)) }
     static let contextLimit = 256
     private var physicalKeys: [KeyboardLayout.KeyStroke]? = []
     private var completedToken: Token?
@@ -71,6 +76,7 @@ public final class WordMonitor {
     func reset(reason: String = "reset", _ extra: [String: Any] = [:], keepingContext: Bool = false) {
         drop(reason, extra)
         if !keepingContext { context = "" }
+        runCount = 0
         _ = hub.bump()
         token = ""; physicalKeys = []; completedToken = nil; liveConverted = false; composing = false; shiftGesture.reset()
         onCancelAnalysis?()
@@ -78,6 +84,7 @@ public final class WordMonitor {
 
     private func appendContext(_ text: String) {
         context += text
+        runCount = min(runCount + text.count, Self.contextLimit)
         if context.count > Self.contextLimit { context = String(context.suffix(Self.contextLimit)) }
     }
 
@@ -92,10 +99,12 @@ public final class WordMonitor {
         } else {
             context = ""
         }
+        runCount = 0
     }
 
     /// Backspace erased the last `count` characters before the caret.
     private func eraseContext(_ count: Int) {
+        runCount = max(0, runCount - count)
         if context.count >= count { context.removeLast(count) } else { context = "" }
     }
 
@@ -107,7 +116,7 @@ public final class WordMonitor {
 
     private func snapshot(suffix: String = "", revision: UInt64) -> Token {
         Token(text: token, suffix: suffix, sourceID: sourceID, app: app, revision: revision,
-              liveConverted: liveConverted, physicalKeys: physicalKeys, context: context)
+              liveConverted: liveConverted, physicalKeys: physicalKeys, context: context, run: run)
     }
 
     private var clean: Bool {
@@ -187,11 +196,12 @@ public final class WordMonitor {
                     eraseContext(1)
                     completedToken = Token(text: previous.text, suffix: String(previous.suffix.dropLast()),
                         sourceID: previous.sourceID, app: previous.app, revision: revision,
-                        liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys, context: previous.context)
+                        liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys, context: previous.context,
+                        run: previous.run)
                 } else {
                     // The word is open again: it leaves the context.
                     if context.hasSuffix(previous.text + previous.suffix) { eraseContext((previous.text + previous.suffix).count) }
-                    else { context = previous.context }
+                    else { context = previous.context; runCount = previous.run.count }
                     completedToken = nil
                     token = previous.text; physicalKeys = previous.physicalKeys; liveConverted = previous.liveConverted
                     onProgress?(snapshot(revision: revision))
@@ -225,7 +235,7 @@ public final class WordMonitor {
             } else if let previous = completedToken, previous.suffix.count < 8 {
                 completedToken = Token(text: previous.text, suffix: previous.suffix + " ", sourceID: previous.sourceID,
                     app: previous.app, revision: revision, liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys,
-                    context: previous.context)
+                    context: previous.context, run: previous.run)
                 appendContext(" ")
             } else { completedToken = nil; appendContext(" ") }
             token = ""; physicalKeys = []; liveConverted = false; return

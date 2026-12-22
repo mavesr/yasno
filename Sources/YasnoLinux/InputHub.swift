@@ -56,6 +56,7 @@ public final class InputHub {
     private var shiftChords: [TimeInterval] = []
     private var faulted = false
     private var stalledReported = false
+    private var activity: TimeInterval = 0
     var accepting = false { didSet { if !accepting { boundaryShift.reset() } } }
     /// Caps Lock as the desktop shows it (the LED it sets on the virtual keyboard).
     public var capsLock = false
@@ -68,6 +69,23 @@ public final class InputHub {
     public var revision: UInt64 { lock.lock(); defer { lock.unlock() }; return generation }
     var hasPendingInput: Bool { lock.lock(); defer { lock.unlock() }; return gated || boundaryReserved || !pending.isEmpty }
     var isFaulted: Bool { get { lock.lock(); defer { lock.unlock() }; return faulted } set { lock.lock(); faulted = newValue; lock.unlock() } }
+
+    /// When the user last pressed a key, clicked or turned the wheel.
+    var lastActivity: TimeInterval { lock.lock(); defer { lock.unlock() }; return activity }
+
+    /// Runs `body` while nothing is held or down, with the keyboard and the engine kept waiting;
+    /// otherwise returns nil.
+    func whileQuiet<T>(_ body: () -> T) -> T? {
+        lock.lock(); defer { lock.unlock() }
+        guard !gated, !boundaryReserved, pending.isEmpty, delivered.isEmpty else { return nil }
+        return body()
+    }
+
+    /// Keys the desktop has down or will have once the held ones are let through.
+    var pressedKeys: Set<UInt16> {
+        lock.lock(); defer { lock.unlock() }
+        return pending.reduce(into: delivered) { if $1.value == 0 { $0.remove($1.code) } else { $0.insert($1.code) } }
+    }
 
     /// Keys pressed now (forwarded down, not yet released): the desktop sees them held.
     var heldKeys: Set<UInt16> { lock.lock(); defer { lock.unlock() }; return delivered }
@@ -103,12 +121,12 @@ public final class InputHub {
             if event.type == InputEvent.relType {
                 // REL_WHEEL 8, REL_HWHEEL 6: Shift+scroll is a chord, not a Shift tap.
                 if event.code == 8 || event.code == 6 || event.code == 11 || event.code == 12 {
-                    boundaryShift.cancel(); scrolledSinceShift = true
+                    boundaryShift.cancel(); scrolledSinceShift = true; activity = clock()
                 }
                 lock.unlock(); flush(released, stalled: stalled); return
             }
             guard event.isKey, KeyCodes.isPointerButton(event.code) else { lock.unlock(); flush(released, stalled: stalled); return }
-            boundaryShift.cancel()
+            boundaryShift.cancel(); activity = clock()
             if event.value == 1 {
                 // A click moves the caret: an edit not yet typed must not land at the new place.
                 if (gated || boundaryReserved), !committing { generation &+= 1; if boundaryReserved { boundaryCancelled = true } }
@@ -119,6 +137,7 @@ public final class InputHub {
             return
         }
         guard event.isKey else { lock.unlock(); flush(released, stalled: stalled); return }
+        activity = clock()
         if event.code == KeyCodes.leftShift || event.code == KeyCodes.rightShift {
             if event.value == 1 { scrolledSinceShift = false }
             else if event.value == 0, scrolledSinceShift { shiftChords = shiftChords.suffix(255) + [event.time] }

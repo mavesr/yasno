@@ -71,6 +71,14 @@ public enum XkbRegistry {
     }
 }
 
+/// What the desktop says about this moment: the layout, the window with the keys, a password entry.
+public struct DesktopState {
+    public var index: Int?
+    public var app: (id: String, name: String)?
+    /// Nil when the desktop did not answer.
+    public var secure: Bool?
+}
+
 /// How the desktop lists and switches its layouts.
 public protocol LayoutBackend: AnyObject {
     var name: String { get }
@@ -81,10 +89,13 @@ public protocol LayoutBackend: AnyObject {
     func focusedApplication() -> (id: String, name: String)?
     /// A password entry of the desktop itself has the keys, or the session is locked.
     func secure() -> Bool
+    /// All three in as few questions as the desktop allows.
+    func state() -> DesktopState
 }
 
 public extension LayoutBackend {
     func secure() -> Bool { false }
+    func state() -> DesktopState { DesktopState(index: currentIndex(), app: focusedApplication(), secure: secure()) }
 }
 
 // MARK: Process helper
@@ -144,25 +155,23 @@ public final class GnomeBackend: LayoutBackend {
         }
     }
 
-    public func currentIndex() -> Int? {
-        guard let state = Self.json("State") as? [String: Any] else { return nil }
-        return state["current"] as? Int
+    /// One call: gnome-shell answers on the thread that also draws the frames.
+    public func state() -> DesktopState {
+        guard let state = Self.json("State") as? [String: Any] else { return DesktopState() }
+        let id = state["app"] as? String ?? ""
+        return DesktopState(index: state["current"] as? Int, app: id.isEmpty ? nil : (id, state["appName"] as? String ?? id),
+                            secure: state["secret"] as? Bool == true || state["locked"] as? Bool == true)
     }
+
+    public func currentIndex() -> Int? { state().index }
 
     public func select(index: Int) -> Bool {
         guard let reply = Self.call("Activate", "(uint32 \(index),)") else { return false }
         return reply.contains("true")
     }
 
-    public func focusedApplication() -> (id: String, name: String)? {
-        guard let state = Self.json("State") as? [String: Any], let id = state["app"] as? String, !id.isEmpty else { return nil }
-        return (id, state["appName"] as? String ?? id)
-    }
-
-    public func secure() -> Bool {
-        guard let state = Self.json("State") as? [String: Any] else { return false }
-        return state["secret"] as? Bool == true || state["locked"] as? Bool == true
-    }
+    public func focusedApplication() -> (id: String, name: String)? { state().app }
+    public func secure() -> Bool { state().secure ?? false }
 }
 
 // MARK: KDE Plasma (Wayland and X11)

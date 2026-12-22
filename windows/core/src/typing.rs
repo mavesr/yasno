@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-use crate::chars::count;
-use crate::detector::Detector;
+use crate::chars::{count, drop_last, suffix};
+use crate::detector::{Detector, Lead, Suggestion};
 use crate::keystroke_edit::KeystrokeEdit;
 use crate::layout::{KeyStroke, KeyboardLayout};
 use crate::layout_cycle::LayoutCycle;
@@ -35,6 +35,8 @@ pub struct Check {
     pub text: String,
     pub layout_id: String,
     pub context: String,
+    /// The end of `context` that was typed on this layout, key by key.
+    pub run: String,
     pub while_typing: bool,
     pub live_converted: bool,
     /// Typing stopped on a two- or three-letter word (search fields get no Space).
@@ -46,7 +48,7 @@ impl Check {
                        correct_spelling: bool) -> Option<CorrectionRequest<'a>> {
         let source = *layouts.iter().find(|l| l.id == self.layout_id)?;
         Some(CorrectionRequest::new(&self.text, source, layouts, ignored, preferred, correct_spelling,
-                                    self.while_typing, self.live_converted, self.paused))
+                                    self.while_typing, self.live_converted, self.paused).after(&self.run))
     }
 }
 
@@ -56,6 +58,14 @@ pub struct Decision {
     pub version: u64,
     pub replacement: String,
     pub target_id: String,
+    /// Words before this one that are read in the other layout too.
+    pub lead: Option<Lead>,
+}
+
+impl Decision {
+    pub fn new(version: u64, s: Suggestion) -> Self {
+        Decision { version, replacement: s.replacement, target_id: s.target.id.clone(), lead: s.lead }
+    }
 }
 
 /// What the app does in the field: erase, type, then switch the layout.
@@ -67,7 +77,7 @@ pub struct Edit {
 }
 
 #[derive(Clone, Debug)]
-struct Undo { original: String, original_layout: String, replacement: String }
+struct Undo { original: String, original_layout: String, replacement: String, lead: Option<Lead> }
 
 #[derive(Clone, Debug)]
 struct ManualCycle { original: String, strokes: Vec<KeyStroke>, source: String, cycle: LayoutCycle, current: String }
@@ -78,7 +88,12 @@ pub struct Typing {
     text: String,
     suffix: String,
     context: String,
+    /// How many characters at the end of `context` were typed on `run_layout` and not replaced since.
+    run: usize,
+    run_layout: String,
     layout_id: String,
+    /// The word was read in another layout: it is not what its keys gave.
+    replaced: bool,
     version: u64,
     live_converted: bool,
     undo: Option<Undo>,
@@ -93,6 +108,10 @@ impl Typing {
     pub fn word(&self) -> &str { &self.text }
     /// A word is being typed: no Space after it yet.
     pub fn in_word(&self) -> bool { !self.text.is_empty() && self.suffix.is_empty() }
+    /// Nothing is remembered about the text before the caret: there is nothing a click could spoil.
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.suffix.is_empty() && self.context.is_empty() && self.undo.is_none() && self.manual.is_none()
+    }
     pub fn version(&self) -> u64 { self.version }
     /// The layout the word was typed in.
     pub fn layout_id(&self) -> &str { &self.layout_id }
@@ -106,6 +125,9 @@ impl Typing {
     fn commit_word(&mut self) {
         self.context.push_str(&self.text);
         self.context.push_str(&self.suffix);
+        if self.replaced || self.run_layout != self.layout_id { self.run = 0; self.run_layout = self.layout_id.clone(); }
+        if !self.replaced { self.run += count(&self.text) + count(&self.suffix); }
+        self.replaced = false;
         let n = count(&self.context);
         if n > CONTEXT_LIMIT { self.context = crate::chars::drop_first(&self.context, n - CONTEXT_LIMIT).to_string(); }
         self.strokes.clear();
@@ -116,7 +138,9 @@ impl Typing {
 
     fn check(&self, while_typing: bool) -> Check {
         Check { version: self.version, text: self.text.clone(), layout_id: self.layout_id.clone(),
-                context: self.context.clone(), while_typing, live_converted: self.live_converted, paused: false }
+                context: self.context.clone(),
+                run: if self.run_layout == self.layout_id { suffix(&self.context, self.run).to_string() } else { String::new() },
+                while_typing, live_converted: self.live_converted, paused: false }
     }
 
     /// Called when typing stopped for 0.6 s: a short unfinished word is checked as complete.
@@ -136,7 +160,7 @@ impl Typing {
                 // monitor's syncSource: the word is a mix of two layouts and is dropped.
                 if !self.text.is_empty() && self.suffix.is_empty() && self.layout_id != layout.id { self.reset(); }
                 if !self.suffix.is_empty() { self.commit_word(); }
-                if self.text.is_empty() { self.layout_id = layout.id.clone(); }
+                if self.text.is_empty() { self.layout_id = layout.id.clone(); self.replaced = false; }
                 self.undo = None;
                 self.manual = None;
                 self.strokes.push(stroke);
@@ -144,7 +168,7 @@ impl Typing {
                 Some(self.check(true))
             }
             Key::Space => {
-                if self.text.is_empty() { self.context.push(' '); return None; }
+                if self.text.is_empty() { self.context.push(' '); self.run += 1; return None; }
                 if !self.suffix.is_empty() { self.suffix.push(' '); self.undo = None; return None; }
                 self.suffix.push(' ');
                 self.manual = None;
@@ -153,6 +177,7 @@ impl Typing {
             Key::Enter | Key::Tab => {
                 self.commit_word();
                 self.context.push(if key == Key::Enter { '\n' } else { '\t' });
+                self.run += 1;
                 self.undo = None;
                 self.manual = None;
                 None
@@ -162,7 +187,7 @@ impl Typing {
                 self.manual = None;
                 if self.suffix.pop().is_some() { return None; }
                 if self.text.pop().is_some() { self.strokes.pop(); if self.text.is_empty() { self.live_converted = false; } }
-                else { self.context.pop(); }
+                else { self.context.pop(); self.run = self.run.saturating_sub(1); }
                 None
             }
             Key::Navigation => { self.reset(); None }
@@ -171,16 +196,31 @@ impl Typing {
 
     /// The detector's answer, if nothing was typed since the check.
     pub fn apply(&mut self, decision: &Decision, layouts: &[&KeyboardLayout]) -> Option<Edit> {
-        if decision.version != self.version || decision.replacement == self.text { return None; }
+        if decision.version != self.version { return None; }
         let target = layouts.iter().find(|l| l.id == decision.target_id)?;
-        let edit = KeystrokeEdit::new(&self.text, &decision.replacement, &self.suffix)?;
+        let switch_to = (target.id != self.layout_id).then(|| target.id.clone());
+        let lead = decision.lead.clone().filter(|l| self.context.ends_with(&l.typed));
+        if decision.replacement == self.text && lead.is_none() {
+            // The text is right in the other layout too: only the layout changes.
+            if switch_to.is_some() { self.set_word(&decision.replacement, target); self.replaced = true; self.version += 1; }
+            return switch_to.map(|id| Edit { deletions: 0, insertion: String::new(), switch_to: Some(id) });
+        }
+        let (typed, read) = lead.as_ref().map_or(("", ""), |l| (l.typed.as_str(), l.read.as_str()));
+        let edit = KeystrokeEdit::new(&format!("{typed}{}", self.text), &format!("{read}{}", decision.replacement), &self.suffix)?;
+        self.replace_lead(typed, read);
         self.undo = Some(Undo { original: self.text.clone(), original_layout: self.layout_id.clone(),
-                                replacement: decision.replacement.clone() });
+                                replacement: decision.replacement.clone(), lead });
         self.set_word(&decision.replacement, target);
         self.live_converted = self.suffix.is_empty();
+        self.replaced = switch_to.is_some();
         self.version += 1;
-        let switch_to = (target.id != self.undo.as_ref().unwrap().original_layout).then(|| target.id.clone());
         Some(Edit { deletions: edit.deletions, insertion: edit.insertion, switch_to })
+    }
+
+    fn replace_lead(&mut self, old: &str, new: &str) {
+        if old.is_empty() { return; }
+        self.context = drop_last(&self.context, count(old)).to_string() + new;
+        self.run = 0;
     }
 
     fn set_word(&mut self, text: &str, layout: &KeyboardLayout) {
@@ -195,9 +235,12 @@ impl Typing {
         self.version += 1;
         let ordered: Vec<String> = KeyboardLayout::cycle_order(layouts).iter().map(|l| l.id.clone()).collect();
         if let Some(undo) = self.undo.take() {
-            if undo.replacement == self.text {
+            let (typed, read) = undo.lead.as_ref().map_or(("", ""), |l| (l.typed.as_str(), l.read.as_str()));
+            if undo.replacement == self.text && self.context.ends_with(read) {
                 let original = layouts.iter().find(|l| l.id == undo.original_layout)?;
-                let edit = KeystrokeEdit::new(&self.text, &undo.original, &self.suffix)?;
+                let edit = KeystrokeEdit::new(&format!("{read}{}", self.text), &format!("{typed}{}", undo.original), &self.suffix)?;
+                self.replace_lead(read, typed);
+                self.replaced = true;
                 let strokes = self.strokes.clone();
                 self.set_word(&undo.original, original);
                 self.live_converted = false;
@@ -242,6 +285,7 @@ impl Typing {
         self.strokes = strokes;
         self.layout_id = target.id.clone();
         self.live_converted = false;
+        self.replaced = true;
         if let Some(m) = self.manual.as_mut() { m.current = target.id.clone(); }
         self.remember_choice(target);
         Some(Edit { deletions: edit.deletions, insertion: edit.insertion, switch_to: Some(target.id.clone()) })

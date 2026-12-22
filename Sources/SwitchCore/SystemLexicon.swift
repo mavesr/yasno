@@ -77,7 +77,8 @@ public final class SystemLexicon {
         return known
     }
 
-    /// The service's suggestions one edit away from the word, lowercased.
+    /// The service's words one edit away from the word, lowercased. Callers ask whether there is
+    /// exactly one, so Linux stops at two.
     public func oneEditGuesses(_ word: String, language: Language) -> [String] {
         guard usable(word, language) else { return [] }
         let key = language.rawValue + "\u{1}" + word
@@ -85,21 +86,17 @@ public final class SystemLexicon {
         let cached = guessCache[key]
         cacheLock.unlock()
         if let cached { return cached }
+        let lower = WordText.canonical(word.lowercased())
+        var guesses: [String] = []
+        serviceLock.lock()
+        #if canImport(AppKit)
         // Each guess call returns autoreleased objects holding a Mach port. Worker threads
         // drain their pools rarely, so without a pool per call a long run (or a long-lived
         // app) exhausts the port limit and the kernel kills the process.
-        serviceLock.lock()
-        #if canImport(AppKit)
         let raw = autoreleasepool {
             NSSpellChecker.shared.guesses(forWordRange: NSRange(location: 0, length: (word as NSString).length), in: word,
                                           language: language.rawValue, inSpellDocumentWithTag: 0) ?? []
         }
-        #else
-        let raw = service.suggest(word, language: language.rawValue)
-        #endif
-        serviceLock.unlock()
-        let lower = WordText.canonical(word.lowercased())
-        var guesses: [String] = []
         // The service suggesting the word itself in capitals (донбассе → Донбассе, сергій →
         // Сергій) means it is a name typed in lowercase, not a slip.
         let isName = raw.contains { WordText.canonical($0.lowercased()) == lower }
@@ -107,6 +104,15 @@ public final class SystemLexicon {
             let candidate = WordText.canonical(guess.lowercased())
             if WordText.isOneEdit(lower, candidate), !guesses.contains(candidate) { guesses.append(candidate) }
         }
+        #else
+        // Accepted in capitals means the same here.
+        if !service.spell(lower.uppercased(), language: language.rawValue) {
+            // Both spellings of a word with ё are in the dictionary; text is mostly without it.
+            guesses = service.oneEditWords(lower, language: language.rawValue, limit: 2,
+                                           alphabet: Detector.alphabet(for: [language]).filter { $0 != "ё" })
+        }
+        #endif
+        serviceLock.unlock()
         cacheLock.lock()
         if guessCache.count >= 20_000 { guessCache.removeAll(keepingCapacity: true) }
         guessCache[key] = guesses

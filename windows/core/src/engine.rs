@@ -119,8 +119,7 @@ pub enum Effect {
 pub struct Answer {
     pub version: u64,
     pub gated: bool,
-    /// The replacement and the layout it is in.
-    pub correction: Option<(String, String)>,
+    pub correction: Option<Decision>,
     /// Why there is none, for the diagnostic journal.
     pub reason: Option<&'static str>,
 }
@@ -141,6 +140,8 @@ pub const FLIGHT_LIMIT: u64 = 1000;
 pub const SWITCH_LIMIT: u64 = 1000;
 pub const PAUSE: u64 = 600;
 const WATCHDOG_TICK: u64 = 100;
+/// Written to the journal in place of text typed before it is known what the field is.
+pub const NOT_CHECKED: &str = "not recorded: field not checked yet";
 
 #[derive(Clone, Debug)]
 struct Gate { version: u64, since: u64, cancelled: bool, word: String }
@@ -173,6 +174,10 @@ pub struct Engine {
     automatic: bool,
     /// The focused field may be edited: known and not a password field.
     editable: bool,
+    /// The focus moved while a word is known and nobody has said yet where to: nothing is edited.
+    doubt: bool,
+    /// The detector's answer that came meanwhile.
+    parked: Option<Answer>,
     /// The detector has loaded its dictionaries: a gate would otherwise wait for the load.
     ready: bool,
     pub corrections: u64,
@@ -192,7 +197,7 @@ impl Engine {
             layouts, detector: Detector::default(), typing: Typing::new(), gesture: ShiftTapGesture::new(),
             shifts: HashSet::new(), ctrl: HashSet::new(), alt: HashSet::new(), win: HashSet::new(),
             caps: false, caps_down: false, gate: None, flight: None, queue: VecDeque::new(), as_text: HashSet::new(),
-            switch: None, last_layout: None, next_batch: 1, effects: Vec::new(), enabled: true, automatic: true, editable: true, ready: true,
+            switch: None, last_layout: None, next_batch: 1, effects: Vec::new(), enabled: true, automatic: true, editable: true, doubt: false, parked: None, ready: true,
             corrections: 0, switch_failed: false, diagnostics: false, redact: None, notes: Vec::new(),
             unknown_layout_noted: false,
         }
@@ -222,7 +227,8 @@ impl Engine {
     fn note(&mut self, event: &str, fields: impl FnOnce(&Engine) -> Value) {
         if !self.diagnostics { return; }
         let Value::Object(mut row) = fields(self) else { return };
-        if let Some(why) = self.redact { crate::diagnostics::redact(&mut row, why); }
+        let why = if self.doubt { Some(NOT_CHECKED) } else { self.redact };
+        if let Some(why) = why { crate::diagnostics::redact(&mut row, why); }
         row.insert("event".into(), event.into());
         self.notes.push(row);
     }
@@ -259,6 +265,7 @@ impl Engine {
             self.typing.reset();
             self.gesture.reset();
             self.cancel_gate();
+            self.settle_focus();
             self.switch = None;
             self.release(ctx);
         }
@@ -286,6 +293,13 @@ impl Engine {
     /// Waiting for the window to apply a layout Yasno selected.
     fn switching(&self) -> bool { self.switch.is_some() && !self.switch_failed }
 
+    /// A click now would change something: text before the caret is remembered, keys are held, or
+    /// a Shift is down (Shift+click is no tap). Otherwise the shell need not watch the mouse:
+    /// Windows calls a mouse hook for every movement, and the pointer waits for the answer.
+    pub fn follows_clicks(&self) -> bool {
+        self.enabled && (self.holding() || !self.shifts.is_empty() || !self.typing.is_empty())
+    }
+
     /// A click: the caret may be anywhere now.
     pub fn caret_moved(&mut self) { self.lose_caret("mouse click"); }
 
@@ -296,8 +310,28 @@ impl Engine {
         if let Some(g) = self.gate.as_mut() { g.cancelled = true; }
     }
 
+    fn settle_focus(&mut self) { self.doubt = false; self.parked = None; }
+
+    /// The focus went to something else in the same window. A search box with a list of suggestions
+    /// reports each highlighted line as the focus while the keys still go to the box: dropping the
+    /// word there left every search typed in the wrong layout. True: a word is known and is kept
+    /// until `focus_kept` or `focus_changed` says what it was; nothing is edited meanwhile.
+    pub fn doubt_focus(&mut self) -> bool {
+        self.doubt = self.enabled && self.editable && (!self.typing.word().is_empty() || self.holding());
+        self.doubt
+    }
+
+    pub fn doubts_focus(&self) -> bool { self.doubt }
+
+    /// The keys still go to the same field: the answer that waited is used.
+    pub fn focus_kept(&mut self, ctx: Context) {
+        self.doubt = false;
+        if let Some(answer) = self.parked.take() { self.answer(answer, ctx); }
+    }
+
     /// Another field or window has the focus.
     pub fn focus_changed(&mut self, ctx: Context) {
+        self.settle_focus();
         self.lose_caret("focus changed");
         self.gesture.reset();
         self.switch = None;
@@ -409,6 +443,11 @@ impl Engine {
 
     /// The detector answered.
     pub fn answer(&mut self, answer: Answer, ctx: Context) {
+        if self.doubt {
+            // Held keys wait for a gated answer, so it is never replaced by another one.
+            if !self.parked.as_ref().is_some_and(|p| p.gated) { self.parked = Some(answer); }
+            return;
+        }
         self.watch_layout(&ctx);
         let mut batch = Vec::new();
         if answer.gated {
@@ -440,7 +479,7 @@ impl Engine {
             self.note("skipped", |e| e.word_fields(&word, live, json!({"reason": reason})));
             return;
         }
-        let Some((replacement, target)) = answer.correction.clone() else {
+        let Some(decision) = answer.correction.clone() else {
             // A check while typing is answered only with a correction.
             if !live {
                 let reason = answer.reason.unwrap_or("no correction");
@@ -448,16 +487,21 @@ impl Engine {
             }
             return;
         };
-        let decision = Decision { version: self.typing.version(), replacement, target_id: target };
+        let decision = Decision { version: self.typing.version(), ..decision };
         let layouts = self.layouts.clone();
         let all: Vec<&KeyboardLayout> = layouts.iter().collect();
         let layout = self.typing.layout_id().to_string();
         if let Some(edit) = self.typing.apply(&decision, &all) {
-            self.corrections += 1;
             let deletions = edit.deletions;
-            self.note("edit", |_| json!({"result": "sent", "text": word, "layout": layout, "live": live,
-                                         "replacement": decision.replacement, "target": decision.target_id,
-                                         "deletions": deletions}));
+            let lead = decision.lead.as_ref().map(|l| l.typed.as_str()).unwrap_or_default();
+            if deletions == 0 && edit.insertion.is_empty() {
+                self.note("layout_only", |e| e.word_fields(&word, live, json!({"target": decision.target_id})));
+            } else {
+                self.corrections += 1;
+                self.note("edit", |_| json!({"result": "sent", "text": word, "layout": layout, "live": live,
+                                             "replacement": decision.replacement, "target": decision.target_id,
+                                             "lead": lead, "deletions": deletions}));
+            }
             self.edit(edit, batch, ctx);
         } else {
             self.note("skipped", |e| e.word_fields(&word, live, json!({

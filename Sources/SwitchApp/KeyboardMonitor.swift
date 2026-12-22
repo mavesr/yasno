@@ -16,6 +16,10 @@ final class KeyboardMonitor {
         /// keys may have gone to another field. An exact replacement verifies the text at the
         /// caret first; an edit that erases by count cannot and must not use this word.
         var focusMoved = false
+        /// The words typed right before this one on the same layout, with the spaces after them.
+        var run = ""
+        /// A focus change was reported since the run began: its words may be in another field.
+        var runMoved = false
     }
     var onToken: ((Token) -> Void)?
     var onProgress: ((Token) -> Void)?
@@ -53,6 +57,10 @@ final class KeyboardMonitor {
     private var token = ""
     private var physicalKeys: [KeyboardLayout.KeyStroke]? = []
     private var completedToken: Token?
+    /// What was typed before the word since the caret was last moved or the layout changed.
+    private var run = ""
+    private var runMoved = false
+    static let runLimit = 200
     private var liveConverted = false
     private var composing = false // A dead key was typed in this word: the field shows other text than the keys.
     private var sourceID = "" { didSet { publishReplayLayout() } }
@@ -63,6 +71,8 @@ final class KeyboardMonitor {
     private var boundaryShiftGesture = ShiftTapGesture() // Tap-side reservation only; under lock.
     private let lock = NSLock()
     private var generation: UInt64 = 0
+    /// Revisions connected by focus notifications alone: no key, click or reset between them.
+    private var focusOnly: (from: UInt64, to: UInt64) = (0, 0)
     private var gated = false
     // The tap reserves a boundary before the main queue can process it. Otherwise a
     // blocked UI thread lets later keys reach a temporarily selected word.
@@ -143,9 +153,24 @@ final class KeyboardMonitor {
         return true
     }
 
-    func commitGate(revision: UInt64) -> Bool {
+    /// Nothing was typed or clicked since `revision`; the focus may have been announced elsewhere.
+    /// A web field that shows suggestions announces each one while the user types, and that must
+    /// not stop an edit which reads the field and checks its focus at every step. An edit made
+    /// blind needs the revision itself.
+    func noInputSince(_ revision: UInt64) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard gated, generation == revision else { return false }
+        return isCurrent(revision, allowingFocus: true)
+    }
+
+    /// Caller holds lock.
+    private func isCurrent(_ revision: UInt64, allowingFocus: Bool) -> Bool {
+        generation == revision
+            || allowingFocus && generation == focusOnly.to && (focusOnly.from...focusOnly.to).contains(revision)
+    }
+
+    func commitGate(revision: UInt64, focusVerified: Bool = false) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard gated, isCurrent(revision, allowingFocus: focusVerified) else { return false }
         committing = true
         lastProgress = clock()
         return true
@@ -179,12 +204,17 @@ final class KeyboardMonitor {
     /// application does so 60–300 ms after the activation notification, often once the user has
     /// started typing: those keys went to the field that has the focus now. The word is kept and
     /// marked (see Token.focusMoved); a word already finished is no longer at the caret, and
-    /// work in flight for the old focus is invalidated.
+    /// work in flight for the old focus is invalidated unless it verifies the field (noInputSince).
     func focusChanged() {
         dispatchPrecondition(condition: .onQueue(.main))
-        lock.lock(); generation &+= 1; lock.unlock()
+        lock.lock()
+        if focusOnly.to != generation { focusOnly.from = generation }
+        generation &+= 1
+        focusOnly.to = generation
+        lock.unlock()
         completedToken = nil
         if !token.isEmpty { focusMovedDuringWord = true }
+        if !run.isEmpty { runMoved = true }
         onCancelAnalysis?()
     }
 
@@ -430,7 +460,25 @@ final class KeyboardMonitor {
         }
         token = ""; physicalKeys = []; completedToken = nil; liveConverted = false; composing = false; shiftGesture.reset()
         focusMovedDuringWord = false
+        clearRun()
         onCancelAnalysis?()
+    }
+
+    private func clearRun() { run = ""; runMoved = false }
+
+    private func extendRun(_ text: String) {
+        run += text
+        if run.count > Self.runLimit { run = String(run.suffix(Self.runLimit)) }
+    }
+
+    /// The finished word was replaced in the same layout: it is another word now, and still
+    /// the end of what was typed here.
+    func reset(replacing original: String, with replacement: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        let gap = String(run.reversed().prefix(while: { $0 == " " }))
+        let kept = run.hasSuffix(original + gap) ? run.dropLast(original.count + gap.count) + replacement + gap : "", moved = runMoved
+        reset(reason: "correction")
+        extendRun(String(kept)); runMoved = moved
     }
 
     /// Called on main after a confirmed mid-word replacement and source switch,
@@ -446,7 +494,8 @@ final class KeyboardMonitor {
 
     private func snapshot(suffix: String = "", revision: UInt64) -> Token {
         Token(text: token, suffix: suffix, sourceID: sourceID, pid: pid,
-              revision: revision, liveConverted: liveConverted, physicalKeys: physicalKeys, focusMoved: focusMovedDuringWord)
+              revision: revision, liveConverted: liveConverted, physicalKeys: physicalKeys, focusMoved: focusMovedDuringWord,
+              run: run, runMoved: runMoved)
     }
 
     /// Invoked on the dedicated tap thread; observation and app state stay on main.
@@ -662,7 +711,7 @@ final class KeyboardMonitor {
                 // A deliberate manual action supersedes any pending word analysis.
                 lock.lock(); generation &+= 1; let revision = generation; lock.unlock()
                 let expected = token.isEmpty ? completedToken : snapshot(revision: revision)
-                token = ""; physicalKeys = []; completedToken = nil; liveConverted = false; onManual?(expected)
+                token = ""; physicalKeys = []; completedToken = nil; liveConverted = false; clearRun(); onManual?(expected)
             }
             return
         }
@@ -685,7 +734,7 @@ final class KeyboardMonitor {
                 Trace.switching.info("key without an application: \(self.token.count) keys dropped")
                 Diagnostics.note("word_dropped", ["reason": "key without an application", "text": token])
             }
-            token = ""; physicalKeys = []; onCancelAnalysis?(); return
+            token = ""; physicalKeys = []; clearRun(); onCancelAnalysis?(); return
         }
         let currentID = sourceID
         if key == 51 {
@@ -699,41 +748,45 @@ final class KeyboardMonitor {
                 // Erasing the Space after a word continues that word. A correction resets
                 // the monitor, so completedToken still matches the field here.
                 if previous.suffix.count > 1 {
+                    if !run.isEmpty { run.removeLast() }
                     completedToken = Token(text: previous.text, suffix: String(previous.suffix.dropLast()),
                         sourceID: previous.sourceID, pid: previous.pid, revision: revision,
                         liveConverted: previous.liveConverted, physicalKeys: previous.physicalKeys,
-                        focusMoved: previous.focusMoved)
+                        focusMoved: previous.focusMoved, run: previous.run, runMoved: previous.runMoved)
                 } else {
                     completedToken = nil
                     token = previous.text; physicalKeys = previous.physicalKeys; liveConverted = previous.liveConverted
                     // The word continues as it was: keys of it may still have gone to another field.
                     focusMovedDuringWord = previous.focusMoved
+                    run = previous.run
                     onProgress?(snapshot(revision: revision))
                 }
-            }
+            } else if !run.isEmpty { run.removeLast() }
             return
         }
         if key == 49 || key == 36 || key == 76 || key == 48 || key == 53 || (123...126).contains(key) { composing = false }
         // A word followed by Tab is finished, like one followed by Space; Tab itself is held.
         if key == 48, !token.isEmpty {
             let completed = snapshot(revision: revision)
-            token = ""; physicalKeys = []; liveConverted = false
+            token = ""; physicalKeys = []; liveConverted = false; clearRun()
             onToken?(completed); return
         }
         // Enter may send a message immediately. Never attempt a delayed edit after sending.
         if key == 36 || key == 76 || key == 48 || key == 53 || (123...126).contains(key) {
-            token = ""; physicalKeys = []; onCancelAnalysis?(); return
+            token = ""; physicalKeys = []; clearRun(); onCancelAnalysis?(); return
         }
         if key == 49 {
             if !token.isEmpty {
                 let completed = snapshot(suffix: " ", revision: revision)
                 completedToken = completed
+                extendRun(token + " ")
                 onToken?(completed)
             } else if let previous = completedToken, previous.suffix.count < 8 {
                 completedToken = Token(text: previous.text, suffix: previous.suffix + " ",
                     sourceID: previous.sourceID, pid: previous.pid, revision: revision, liveConverted: previous.liveConverted,
-                    physicalKeys: previous.physicalKeys, focusMoved: previous.focusMoved)
-            } else { completedToken = nil }
+                    physicalKeys: previous.physicalKeys, focusMoved: previous.focusMoved, run: previous.run, runMoved: previous.runMoved)
+                extendRun(" ")
+            } else { completedToken = nil; extendRun(" ") }
             token = ""; physicalKeys = []; liveConverted = false; return
         }
         // At a session tap Unicode may still reflect the event's source layout, while the
@@ -745,7 +798,7 @@ final class KeyboardMonitor {
             Trace.switching.info("key without a character in the current layout: word of \(self.token.count) letters dropped")
             Diagnostics.note("word_dropped", ["reason": "key without a character in the layout", "text": token,
                                               "key": Int(key), "layout": currentID, "pid": Int(pid)])
-            token = ""; return
+            token = ""; clearRun(); return
         }
         // The application composes a dead key with the next one (c a f ' e is café on US
         // International). Counting keys would then erase a character before the word: leave it.
@@ -753,13 +806,13 @@ final class KeyboardMonitor {
                                          capsLock: flags.contains(.maskAlphaShift)) {
             Trace.switching.info("dead key: word of \(self.token.count) letters dropped")
             Diagnostics.note("word_dropped", ["reason": "dead key", "text": token, "key": Int(key), "layout": currentID, "pid": Int(pid)])
-            composing = true; token = ""; physicalKeys = []; onCancelAnalysis?(); return
+            composing = true; token = ""; physicalKeys = []; clearRun(); onCancelAnalysis?(); return
         }
         guard !string.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
               token.count + string.count <= 512 else {
             Trace.switching.info("control character or overlong word: word of \(self.token.count) letters dropped")
             Diagnostics.note("word_dropped", ["reason": "control character or overlong word", "text": String(token.prefix(80)), "pid": Int(pid)])
-            token = ""; return
+            token = ""; clearRun(); return
         }
         token += string
         physicalKeys?.append(.init(key: UInt16(key), shift: flags.contains(.maskShift), capsLock: flags.contains(.maskAlphaShift)))

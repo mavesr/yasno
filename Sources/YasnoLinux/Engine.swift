@@ -22,6 +22,8 @@ func trace(_ message: @autoclosure () -> String) {
 }
 
 public final class Engine {
+    struct Lead { var typed = "", read = "" }
+
     public struct Receipt {
         let original: String
         let replacement: String
@@ -29,6 +31,8 @@ public final class Engine {
         let layoutID: String
         let cycle: LayoutCycle?
         var live = false
+        /// The words before the last one that the same edit read in the other layout.
+        var lead = Lead()
         var physicalKeys: [KeyboardLayout.KeyStroke]? = nil
         var keystrokes: (suffix: String, revision: UInt64)? = nil
         let app: String
@@ -61,8 +65,10 @@ public final class Engine {
     /// The application that has the keys, cached by refresh() and at each word start.
     private(set) var activeApp: (id: String, name: String)?
     public var monitoringAllowed: () -> Bool = { true }
-    public var secureInput = false
+    public private(set) var secureInput = false
     private var allowed = false
+    /// The layout as the desktop reported it when the word being typed began.
+    private var wordStartSource = ""
 
     public init(hub: InputHub, typist: Typist, settings: Settings, backend: LayoutBackend?,
                 queue: DispatchQueue = DispatchQueue(label: "yasno.engine", qos: .userInteractive)) {
@@ -72,11 +78,14 @@ public final class Engine {
         monitor.onProgress = { [weak self] in self?.progress($0) }
         monitor.onManual = { [weak self] in self?.manual(after: $0) }
         monitor.onCancelAnalysis = { [weak self] in self?.cancelTypingTask() }
-        monitor.currentSourceID = { [weak self] in self?.currentID() ?? "" }
+        monitor.currentSourceID = { [weak self] in self?.wordStartSource ?? "" }
         monitor.currentApp = { [weak self] in self?.activeApp?.id ?? "" }
         monitor.onWordStart = { [weak self] in
-            guard let self else { return }
-            _ = self.lookupApp()
+            guard let self, let state = self.backend?.state() else { return }
+            self.wordStartSource = self.id(at: state.index)
+            self.noteApp(state.app)
+            // A password entry opened since the last refresh is known before its first key.
+            self.setSecure(state.secure)
             self.apply(allowed: self.allowed)
         }
         monitor.secureInput = { [weak self] in self?.secureInput ?? false }
@@ -156,8 +165,10 @@ public final class Engine {
         return specs[index].id
     }
 
-    func currentID() -> String {
-        guard let index = backend?.currentIndex(), index >= 0, index < specs.count else { return "" }
+    func currentID() -> String { id(at: backend?.currentIndex()) }
+
+    private func id(at index: Int?) -> String {
+        guard let index, index >= 0, index < specs.count else { return "" }
         return specs[index].id
     }
 
@@ -172,21 +183,40 @@ public final class Engine {
         return true
     }
 
-    func lookupApp() -> String {
-        if let app = backend?.focusedApplication() {
-            if app.id != activeApp?.id {
-                Diagnostics.note("app", ["app": app.id, "name": app.name, "previous": activeApp?.id ?? "",
-                                         "excluded": settings.isExcluded(app.id), "monitoring": monitor.enabled])
-            }
-            activeApp = app
+    private func noteApp(_ app: (id: String, name: String)?) {
+        guard let app else { return }
+        if app.id != activeApp?.id {
+            Diagnostics.note("app", ["app": app.id, "name": app.name, "previous": activeApp?.id ?? "",
+                                     "excluded": settings.isExcluded(app.id), "monitoring": monitor.enabled])
         }
-        return activeApp?.id ?? ""
+        activeApp = app
+    }
+
+    /// Nil (the desktop did not answer) leaves it as it was: a locked screen stays one.
+    private func setSecure(_ secure: Bool?) {
+        guard let secure, secureInput != secure else { return }
+        secureInput = secure
+        Diagnostics.setSecure(secure)
+    }
+
+    /// Engine queue. Follows the desktop between words: the layout, the application that has the
+    /// keys and a password entry come in one answer. The list of layouts, which changes when the
+    /// user edits the system settings, is another question and is asked less often.
+    public func refresh(layoutList: Bool = true) {
+        var state = backend?.state()
+        if layoutList || layouts.count < 2 || (state?.index).map({ $0 >= specs.count }) == true, reloadLayouts() {
+            state = backend?.state()
+        }
+        sourceChanged(to: id(at: state?.index))
+        noteApp(state?.app)
+        setSecure(state?.secure)
     }
 
     /// Engine queue. A layout the user picked (not one Yasno selected) becomes the preferred
     /// Cyrillic layout for this application and in general, as on the Mac.
-    public func sourceChanged() {
-        let id = currentID()
+    public func sourceChanged() { sourceChanged(to: currentID()) }
+
+    private func sourceChanged(to id: String) {
         guard id != lastSource else { if id == automaticSource { automaticSource = nil }; return }
         let programmatic = id == automaticSource
         lastSource = id; automaticSource = nil
@@ -241,15 +271,15 @@ public final class Engine {
               previous.layoutID == token.sourceID,
               let origin = layouts.first(where: { $0.id == previous.sourceID }),
               let current = layouts.first(where: { $0.id == token.sourceID }) else { return }
-        let original: String
-        if token.text.hasPrefix(previous.replacement),
-           let tail = current.convert(String(token.text.dropFirst(previous.replacement.count)), to: origin) {
+        let original: String, text = previous.lead.read + token.text
+        if text.hasPrefix(previous.replacement),
+           let tail = current.convert(String(text.dropFirst(previous.replacement.count)), to: origin) {
             original = previous.original + tail
-        } else if previous.replacement.hasPrefix(token.text), previous.original.count == previous.replacement.count {
-            original = String(previous.original.prefix(token.text.count))
+        } else if previous.replacement.hasPrefix(text), previous.original.count == previous.replacement.count {
+            original = String(previous.original.prefix(text.count))
         } else { receipt = nil; return }
-        receipt = Receipt(original: original, replacement: token.text, sourceID: previous.sourceID,
-                          layoutID: previous.layoutID, cycle: nil, live: true, app: previous.app)
+        receipt = Receipt(original: original, replacement: text, sourceID: previous.sourceID,
+                          layoutID: previous.layoutID, cycle: nil, live: true, lead: previous.lead, app: previous.app)
     }
 
     private func request(for token: WordMonitor.Token, source: KeyboardLayout, whileTyping: Bool, paused: Bool = false) -> CorrectionRequest {
@@ -257,7 +287,7 @@ public final class Engine {
         return CorrectionRequest(text: token.text, source: source, layouts: layouts, ignored: ignored,
                                  preferredTargetID: values.preferredLayouts[token.app] ?? values.lastManualCyrillic,
                                  correctSpelling: values.correctSpelling, whileTyping: whileTyping,
-                                 liveConverted: token.liveConverted, paused: paused)
+                                 liveConverted: token.liveConverted, paused: paused, run: token.run)
     }
 
     private func process(_ token: WordMonitor.Token, whileTyping: Bool = false, paused: Bool = false) {
@@ -307,10 +337,16 @@ public final class Engine {
                     "reason": "dictionaries see no other layout", "spelling": request.correctSpelling]))
                 return
             }
-            guard let suggestion = detector.correction(request, context: token.context) else {
+            guard var suggestion = detector.correction(request, context: token.context) else {
                 Diagnostics.note("no_suggestion", Diagnostics.word(token, live: whileTyping, ["reason": "no correction"]))
                 return
             }
+            guard suggestion.changesText else { followSentence(to: suggestion.target, after: token); return }
+            // Everything typed again needs a key in the other layout.
+            if suggestion.leadReplacement.contains(where: { Self.stroke(for: $0, in: suggestion.target, capsLock: false) == nil }) {
+                suggestion.dropLead()
+            }
+            let original = suggestion.lead + token.text, replacement = suggestion.leadReplacement + suggestion.replacement
             guard let edit = Self.keystrokeEdit(for: token, suggestion: suggestion, source: source),
                   hub.revision == token.revision, !secureInput,
                   hub.commitGate(revision: token.revision) else {
@@ -321,22 +357,35 @@ public final class Engine {
                     "reason": reason, "replacement": suggestion.replacement, "target": suggestion.target.id]))
                 return
             }
-            let typed = type(edit, typed: token.text, suffix: token.suffix, from: source, in: suggestion.target, gate: token.revision)
+            let typed = type(edit, typed: original, suffix: token.suffix, from: source, in: suggestion.target, gate: token.revision)
             Diagnostics.note("edit", Diagnostics.word(token, live: whileTyping, [
-                "result": typed ? "success" : "failed", "replacement": suggestion.replacement, "target": suggestion.target.id,
+                "result": typed ? "success" : "failed", "replacement": replacement, "lead": suggestion.lead, "target": suggestion.target.id,
                 "deletions": edit.deletions, "layout_after": currentIDSafe()]))
             queue.sync {
-                self.handle(typed, original: token.text, erased: token.text, replacement: suggestion.replacement, sourceID: source.id,
-                            target: suggestion.target, live: whileTyping, keystrokeSuffix: token.suffix, app: token.app)
+                self.handle(typed, original: original, erased: original, replacement: replacement, sourceID: source.id,
+                            target: suggestion.target, live: whileTyping, lead: Lead(typed: suggestion.lead, read: suggestion.leadReplacement),
+                            keystrokeSuffix: token.suffix, app: token.app)
             }
         }
+    }
+
+    /// Worker, inside the gate: the words typed are right in the other Cyrillic layout too, and
+    /// only there make sense together. The text stays, the layout follows.
+    private func followSentence(to target: KeyboardLayout, after token: WordMonitor.Token) {
+        guard hub.revision == token.revision, !secureInput, hub.commitGate(revision: token.revision) else { return }
+        typist.settle()
+        let selected = queue.sync { self.selectLayout(target) }
+        hub.progress()
+        Diagnostics.note("layout_only", Diagnostics.word(token, live: false, ["target": target.id, "selected": selected]))
+        if selected { queue.async { self.setDetail("Раскладка: \(target.name), по языку фразы.") } }
     }
 
     /// As AppModel.keystrokeEdit in its blind mode: only layout changes are typed, and a lone
     /// letter (a shortcut on a canvas, a shell command) is converted only by Shift.
     static func keystrokeEdit(for token: WordMonitor.Token, suggestion: Suggestion, source: KeyboardLayout) -> KeystrokeEdit? {
         guard suggestion.target.id != source.id, token.text.count > 1 else { return nil }
-        return KeystrokeEdit(typed: token.text, replacement: suggestion.replacement, suffix: token.suffix)
+        return KeystrokeEdit(typed: suggestion.lead + token.text, replacement: suggestion.leadReplacement + suggestion.replacement,
+                             suffix: token.suffix)
     }
 
     /// Worker, inside a committed gate. Selects the target layout, erases and presses the
@@ -391,23 +440,26 @@ public final class Engine {
 
     /// `erased` is what was on screen before `replacement` was typed in its place.
     private func handle(_ success: Bool, original: String, erased: String, replacement: String, sourceID: String,
-                        target: KeyboardLayout, cycle: LayoutCycle? = nil, live: Bool = false,
+                        target: KeyboardLayout, cycle: LayoutCycle? = nil, live: Bool = false, lead: Lead = Lead(),
                         physicalKeys: [KeyboardLayout.KeyStroke]? = nil, keystrokeSuffix: String, app: String) {
         guard success else { setDetail("Не удалось переключить раскладку для замены."); return }
         if !live {
             monitor.reset(keepingContext: true)
             monitor.noteEdit(erased: erased, replacement: replacement, suffix: keystrokeSuffix)
+        } else if !lead.typed.isEmpty {
+            // The word itself is still being typed.
+            monitor.noteEdit(erased: lead.typed, replacement: lead.read, suffix: "")
         }
         corrections += 1
         receipt = Receipt(original: original, replacement: replacement, sourceID: sourceID, layoutID: target.id, cycle: cycle,
-                          live: live, physicalKeys: physicalKeys, keystrokes: (keystrokeSuffix, monitor.revision), app: app)
+                          live: live, lead: lead, physicalKeys: physicalKeys, keystrokes: (keystrokeSuffix, monitor.revision), app: app)
         if cycle != nil {
             guard selectManually(target, app: app) else { return }
         } else if currentID() != target.id, !selectLayout(target) {
             Diagnostics.note("layout_not_selected", ["target": target.id, "current": currentID(), "after_edit": true])
             setDetail("Текст исправлен, но раскладку переключить не удалось."); return
         }
-        if live { monitor.resumeAfterLiveCorrection(text: replacement, sourceID: target.id, app: app) }
+        if live { monitor.resumeAfterLiveCorrection(text: String(replacement.dropFirst(lead.read.count)), sourceID: target.id, app: app) }
         receipt?.keystrokes?.revision = monitor.revision
         setDetail(cycle == nil ? "Исправлено. Короткий Shift — отменить." : "Раскладка: \(target.name). Ещё короткий Shift — следующий язык.")
     }
@@ -469,7 +521,8 @@ public final class Engine {
         }
         let current = layouts.first(where: { $0.id == sourceID })
         if let receipt, let keystrokes = receipt.keystrokes, receipt.app == app,
-           expectedToken.map({ [receipt.original, receipt.replacement].contains($0.text) }) ?? (revision == keystrokes.revision &+ 1) {
+           expectedToken.map({ $0.text == receipt.original.dropFirst(receipt.lead.typed.count)
+                                   || $0.text == receipt.replacement.dropFirst(receipt.lead.read.count) }) ?? (revision == keystrokes.revision &+ 1) {
             let suffix = expectedToken?.suffix ?? keystrokes.suffix
             guard let origin = layouts.first(where: { $0.id == receipt.sourceID }), let current else { return true }
             if let cycle = receipt.cycle {
@@ -495,7 +548,11 @@ public final class Engine {
                                        keystrokes: (suffix, self.monitor.revision), app: app)
                 _ = self.selectManually(origin, app: app)
                 if receipt.live, suffix.isEmpty {
-                    self.monitor.resumeAfterLiveCorrection(text: receipt.original, sourceID: origin.id, app: app)
+                    if !receipt.lead.typed.isEmpty {
+                        self.monitor.noteEdit(erased: receipt.lead.read, replacement: receipt.lead.typed, suffix: "")
+                    }
+                    self.monitor.resumeAfterLiveCorrection(text: String(receipt.original.dropFirst(receipt.lead.typed.count)),
+                                                           sourceID: origin.id, app: app)
                 } else {
                     self.monitor.noteEdit(erased: receipt.replacement, replacement: receipt.original, suffix: suffix)
                 }
@@ -538,7 +595,7 @@ public final class Engine {
         hub.lock.lock(); hub.accepting = enabled; hub.lock.unlock()
     }
 
-    public func refreshApp() { _ = lookupApp() }
+    public func refreshApp() { noteApp(backend?.focusedApplication()) }
     public var currentAppID: String { activeApp?.id ?? "" }
     public var currentAppName: String { activeApp?.name ?? "" }
 }

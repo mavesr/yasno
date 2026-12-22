@@ -181,6 +181,44 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(rig.desktop.field, "Цю ")
     }
 
+    /// Most words are spelled alike on both Cyrillic layouts or are words of the other language:
+    /// the layout follows the sentence, and the words before are corrected with it.
+    func testRussianTypedOnUkrainianLayoutIsFixedToItsFirstWord() {
+        for (sentences, meant, start) in [(Array(Self.russian.prefix(3)) + ["ты уже дома", "мы были там вчера", "как там твои дела"], "xkb:ru", "xkb:ua"),
+                                          (Array(Self.ukrainian.prefix(3)) + ["ти вже вдома", "ми були там вчора"], "xkb:ua", "xkb:ru")] {
+            let (score, failures) = run(sentences, meaning: meant, startingIn: start)
+            XCTAssertEqual(failures, [], "\(score)")
+        }
+    }
+
+    func testTheLayoutFollowsWithoutAnEdit() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.userSelects(2)
+        rig.engine.queue.sync { rig.engine.sourceChanged() }
+        rig.click()
+        rig.type("как там дела ", meaning: rig.layout("xkb:ru"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "как там дела ")
+        XCTAssertEqual(rig.desktop.currentIndex(), 1)
+        XCTAssertEqual(rig.engine.corrections, 0)
+    }
+
+    func testShiftUndoesTheEarlierWordsToo() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.userSelects(2)
+        rig.engine.queue.sync { rig.engine.sourceChanged() }
+        rig.click()
+        rig.type("ты этого ", meaning: rig.layout("xkb:ru"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ты этого ")
+        rig.tapShift()
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ті єтого ")
+        XCTAssertEqual(rig.desktop.currentIndex(), 2)
+    }
+
     func testFailedLayoutSwitchLeavesTheWordAsTyped() {
         let rig = TypingRig()
         var random = SystemRandomNumberGenerator()
@@ -214,6 +252,37 @@ final class TypingTests: XCTestCase {
         rig.type("ghbdtn vbh ", meaning: rig.layout("xkb:us"), random: &random)
         rig.settle()
         XCTAssertEqual(rig.desktop.field, "привет мир ")
+    }
+
+    /// gnome-shell answers on the thread that draws the frames: one question for a word.
+    func testAWordAsksTheDesktopOnce() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        let before = rig.desktop.questions
+        rig.type("hello there ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "hello there ")
+        XCTAssertEqual(rig.desktop.questions - before, 2)
+    }
+
+    /// A password entry that opened since the last refresh is known before its first key is taken.
+    func testPasswordEntryIsNoticedAtItsFirstKey() {
+        let rig = TypingRig()
+        var random = SystemRandomNumberGenerator()
+        rig.desktop.password = true
+        rig.type("ghbdtn ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "ghbdtn ")
+        XCTAssertEqual(rig.engine.monitor.token, "")
+        XCTAssertTrue(rig.engine.secureInput)
+        // No answer from the desktop does not unlock it.
+        rig.desktop.answers = false
+        rig.engine.queue.sync { rig.engine.refresh() }
+        XCTAssertTrue(rig.engine.secureInput)
+        rig.desktop.answers = true; rig.desktop.password = false; rig.desktop.clear()
+        rig.type("ghbdtn ", meaning: rig.layout("xkb:us"), random: &random)
+        rig.settle()
+        XCTAssertEqual(rig.desktop.field, "привет ")
     }
 
     func testPausedEngineForwardsEverything() {

@@ -101,4 +101,14 @@ final class AccessibleEditorTests: XCTestCase {
         // A host window hidden on another Space holds no field.
         XCTAssertEqual(target([window(51856, sheet, visible: false), window(52180, sheet)]), 51856)
     }
+
+    /// The field behind a list of suggestions is looked for by the word just typed. Two fields that
+    /// hold it, or one that does not answer in time, leave the word as it is.
+    func testOnlyTheOneFieldThatHoldsTheWordIsTaken() {
+        XCTAssertEqual(AccessibleEditor.only([1, 2, 3]) { $0 == 2 }, 2)
+        XCTAssertNil(AccessibleEditor.only([1, 2, 3]) { $0 > 1 })
+        XCTAssertNil(AccessibleEditor.only([1, 2, 3]) { _ in false })
+        XCTAssertNil(AccessibleEditor.only([1, 2, 3]) { $0 == 3 ? nil : $0 == 1 })
+        XCTAssertNil(AccessibleEditor.only([Int]()) { _ in true })
+    }
 }

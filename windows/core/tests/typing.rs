@@ -21,7 +21,7 @@ impl<'a> Field<'a> {
         let req = check.request(&self.layouts, &HashSet::new(), self.t.preferred.as_deref(), true).unwrap();
         if !self.d.may_correct(&req) { return; }
         if let Some(s) = self.d.correction(&req, &check.context) {
-            let decision = Decision { version: check.version, replacement: s.replacement, target_id: s.target.id.clone() };
+            let decision = Decision::new(check.version, s);
             if let Some(e) = self.t.apply(&decision, &self.layouts) { self.perform(e); }
         }
     }
@@ -40,6 +40,17 @@ impl<'a> Field<'a> {
                 Key::Enter => self.text.push('\n'),
                 Key::Backspace => { self.text.pop(); }
                 _ => {}
+            }
+            if let Some(check) = self.t.key(key, self.layout) { self.decide(check); }
+        }
+    }
+    /// Type the keys that give this text on `meant`.
+    fn meant(&mut self, meant: &KeyboardLayout, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' { Key::Space } else { Key::Char(meant.stroke(c).unwrap()) };
+            match key {
+                Key::Char(s) => self.text.push_str(self.layout.character(s.key, s.shift, false).unwrap()),
+                _ => self.text.push(' '),
             }
             if let Some(check) = self.t.key(key, self.layout) { self.decide(check); }
         }
@@ -118,7 +129,7 @@ fn late_answer_is_dropped_and_navigation_forgets_the_word() {
     for c in "ghbdtn".chars() { t.key(Key::Char(us.stroke(c).unwrap()), &us); }
     let check = t.key(Key::Space, &us).unwrap();
     t.key(Key::Char(KeyStroke::new(0x22, false)), &us); // typed on before the answer came
-    let stale = Decision { version: check.version, replacement: "привет".into(), target_id: "00000419".into() };
+    let stale = Decision { version: check.version, replacement: "привет".into(), target_id: "00000419".into(), lead: None };
     assert!(t.apply(&stale, &[&us]).is_none());
     t.key(Key::Navigation, &us);
     assert_eq!(t.word(), "");
@@ -146,4 +157,56 @@ fn short_word_converts_after_a_pause() {
     f.decide(check);
     assert_eq!(f.text, "usa");
     assert_eq!(f.layout.id, us.id);
+}
+
+const RUSSIAN: &[&str] = &["привет как дела", "ты где", "мы уже дома", "и что ты думаешь", "ты не знаешь где он",
+    "сегодня вечером буду дома", "он сказал что не может", "вы можете мне помочь", "Привет, как ты?", "давай завтра встретимся"];
+const UKRAINIAN: &[&str] = &["привіт як справи", "ти де зараз", "ми вже вдома", "і що ти думаєш", "сьогодні ввечері буду вдома",
+    "він сказав що не може", "ви можете мені допомогти", "Привіт, як ти?", "давай завтра зустрінемось"];
+
+/// Most words are spelled alike on both Cyrillic layouts or are words of the other language:
+/// the layout follows the sentence, and the words before are corrected with it.
+#[test]
+fn a_phrase_on_the_other_cyrillic_layout_is_right_to_its_first_word() {
+    let d = Detector::default();
+    let (us, ru, uk) = (layouts::us(), layouts::russian(), layouts::ukrainian());
+    for (phrases, meant, other) in [(RUSSIAN, &ru, &uk), (UKRAINIAN, &uk, &ru)] {
+        for start in [other, meant] {
+            for phrase in phrases {
+                let mut f = Field::new(&d, vec![&us, &ru, &uk]);
+                f.layout = start;
+                f.meant(meant, &format!("{phrase} "));
+                assert_eq!(f.text, format!("{phrase} "));
+                assert_eq!(f.layout.id, meant.id, "{phrase}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_layout_follows_words_spelled_alike_without_an_edit() {
+    let d = Detector::default();
+    let (us, ru, uk) = (layouts::us(), layouts::russian(), layouts::ukrainian());
+    let mut f = Field::new(&d, vec![&us, &ru, &uk]);
+    f.layout = &uk;
+    f.meant(&ru, "как там дела ");
+    assert_eq!((f.text.as_str(), &f.layout.id), ("как там дела ", &ru.id));
+    // Nothing was replaced, so there is nothing to undo: Shift converts the last word.
+    f.tap();
+    assert_ne!(f.layout.id, ru.id);
+}
+
+#[test]
+fn shift_undoes_the_earlier_words_too() {
+    let d = Detector::default();
+    let (us, ru, uk) = (layouts::us(), layouts::russian(), layouts::ukrainian());
+    let mut f = Field::new(&d, vec![&us, &ru, &uk]);
+    f.layout = &uk;
+    f.meant(&ru, "ты этого ");
+    assert_eq!((f.text.as_str(), &f.layout.id), ("ты этого ", &ru.id));
+    f.tap();
+    assert_eq!((f.text.as_str(), &f.layout.id), ("ті єтого ", &uk.id));
+    // What the user put back is not read again with the next word.
+    f.meant(&ru, "знаешь ");
+    assert!(f.text.starts_with("ті єтого "), "{}", f.text);
 }

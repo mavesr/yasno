@@ -15,20 +15,22 @@ public struct CorrectionRequest {
     public let liveConverted: Bool
     /// Typing stopped on a word too short to be checked while it is typed.
     public let paused: Bool
+    /// The text typed right before the word on the same layout, with nothing in between.
+    public let run: String
 
     public init(text: String, source: KeyboardLayout, layouts: [KeyboardLayout], ignored: Set<String> = [],
                 preferredTargetID: String?, correctSpelling: Bool, whileTyping: Bool, liveConverted: Bool = false,
-                paused: Bool = false) {
+                paused: Bool = false, run: String = "") {
         // An exception written with one apostrophe also covers the others (п'ятниця, п’ятниця).
         self.text = text; self.source = source; self.layouts = layouts
         self.ignored = ignored.union(ignored.map { WordText.canonical($0.lowercased()) })
         self.preferredTargetID = preferredTargetID; self.correctSpelling = correctSpelling
-        self.whileTyping = whileTyping; self.liveConverted = liveConverted; self.paused = paused
+        self.whileTyping = whileTyping; self.liveConverted = liveConverted; self.paused = paused; self.run = run
     }
 
-    func with(text: String) -> CorrectionRequest {
+    func with(text: String, after prefix: String = "") -> CorrectionRequest {
         CorrectionRequest(text: text, source: source, layouts: layouts, ignored: ignored, preferredTargetID: preferredTargetID,
-                          correctSpelling: correctSpelling, whileTyping: whileTyping, liveConverted: liveConverted, paused: paused)
+                          correctSpelling: correctSpelling, whileTyping: whileTyping, liveConverted: liveConverted, paused: paused, run: run + prefix)
     }
 
     /// The whole text as typed is an exception, checked before any symbols around it are
@@ -62,7 +64,7 @@ extension Detector {
     /// no correction can follow, whatever the surrounding text turns out to be.
     public func mayCorrect(_ request: CorrectionRequest) -> Bool {
         if request.isIgnored { return false }
-        if let prefix = request.openingSymbols { return mayCorrect(request.with(text: String(request.text.dropFirst(prefix.count)))) }
+        if let prefix = request.openingSymbols { return mayCorrect(request.with(text: String(request.text.dropFirst(prefix.count)), after: prefix)) }
         if let suffix = request.closingSymbols { return mayCorrect(request.with(text: String(request.text.dropLast(suffix.count)))) }
         if request.liveConverted {
             // A live-converted word only gets a spelling pass, once it is complete.
@@ -79,19 +81,22 @@ extension Detector {
                                     ignored: request.ignored, spellingAware: request.correctSpelling)
             : maySuggestCompleted(request.text, source: request.source, layouts: request.layouts,
                                   ignored: request.ignored, correctSpelling: request.correctSpelling)
+                || sentenceCorrection(request, context: request.run, own: nil) != nil
     }
 
     /// The replacement for the word, given up to 256 characters typed before it.
     public func correction(_ request: CorrectionRequest, context: String) -> Suggestion? {
         if request.isIgnored { return nil }
         if let prefix = request.openingSymbols {
-            return correction(request.with(text: String(request.text.dropFirst(prefix.count))), context: context + prefix).map {
+            return correction(request.with(text: String(request.text.dropFirst(prefix.count)), after: prefix), context: context + prefix).map {
                 Suggestion(original: request.text, replacement: prefix + $0.replacement, target: $0.target, score: $0.score)
             }
         }
         if let suffix = request.closingSymbols {
             return correction(request.with(text: String(request.text.dropLast(suffix.count))), context: context).map {
-                Suggestion(original: request.text, replacement: $0.replacement + suffix, target: $0.target, score: $0.score)
+                var whole = Suggestion(original: request.text, replacement: $0.replacement + suffix, target: $0.target, score: $0.score)
+                whole.lead = $0.lead; whole.leadReplacement = $0.leadReplacement
+                return whole
             }
         }
         if request.liveConverted {
@@ -100,16 +105,19 @@ extension Detector {
                                    ignored: request.ignored, preferredTargetID: request.preferredTargetID, context: context)
         }
         if request.whileTyping, request.paused {
-            return suggestAfterPause(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
-                                     preferredTargetID: request.preferredTargetID, context: context,
-                                     spellingAware: request.correctSpelling)
+            return sentenceCorrection(request, context: context, own:
+                suggestAfterPause(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
+                                  preferredTargetID: request.preferredTargetID, context: context,
+                                  spellingAware: request.correctSpelling))
         }
         return request.whileTyping
-            ? suggestWhileTyping(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
+            ? sentenceCorrection(request, context: context, own:
+                suggestWhileTyping(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
+                                   preferredTargetID: request.preferredTargetID, context: context,
+                                   spellingAware: request.correctSpelling))
+            : sentenceCorrection(request, context: context, own:
+                suggestCompleted(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
                                  preferredTargetID: request.preferredTargetID, context: context,
-                                 spellingAware: request.correctSpelling)
-            : suggestCompleted(request.text, source: request.source, layouts: request.layouts, ignored: request.ignored,
-                               preferredTargetID: request.preferredTargetID, context: context,
-                               correctSpelling: request.correctSpelling)
+                                 correctSpelling: request.correctSpelling))
     }
 }

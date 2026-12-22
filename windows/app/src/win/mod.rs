@@ -19,14 +19,16 @@ mod window;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
-    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, SetThreadPriority, WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -37,8 +39,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use serde_json::{json, Map, Value};
 use yasno_core::diagnostics::{State as DiagnosticState, SECRET};
-use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer};
-use yasno_core::typing::Check;
+use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer, NOT_CHECKED};
+use yasno_core::typing::{Check, Decision};
 use yasno_core::{Detector, KeyboardLayout};
 
 use settings::Settings;
@@ -88,6 +90,9 @@ pub struct App {
     ignored: Arc<HashSet<String>>,
     outbox: Vec<Effect>,
     flush_posted: bool,
+    keyboard_hook: usize,
+    /// Installed only while a click could change something, see `Engine::follows_clicks`.
+    mouse_hook: usize,
     target: Option<layouts::Target>,
     excluded: bool,
     elevated: bool,
@@ -214,14 +219,17 @@ unsafe fn main_loop(mutex: HANDLE, show_window: bool, self_test: Option<String>)
     engine.set_caps_lock(GetKeyState(VK_CAPITAL as i32) & 1 != 0);
     engine.typing.preferred = settings.preferred.clone();
     APP.with(|cell| *cell.borrow_mut() = Some(App {
-        hwnd, hkls, system_hkls: layouts::system_list().into_iter().map(|h| h as usize).collect(), engine, worker: sender, settings, ignored, outbox: Vec::new(), flush_posted: false, target: None,
+        hwnd, hkls, system_hkls: layouts::system_list().into_iter().map(|h| h as usize).collect(), engine, worker: sender, settings, ignored, outbox: Vec::new(), flush_posted: false,
+        keyboard_hook: 0, mouse_hook: 0, target: None,
         excluded: false, elevated: false, last_app: None, field_generation: 0, last_focus: (0, 0, 0), inspector,
         update_busy: false, update_retries: 0, update_message: String::new(), detail: String::new(), diagnostics: diagnostic_service, diagnostic,
     }));
 
     add_tray_icon(hwnd);
-    SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), instance, 0);
-    SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance, 0);
+    // Every key waits for this thread: a build or a game that takes all cores must not delay it.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    typed_since_last_asked();
+    with_app(|a| a.install_keyboard_hook());
     SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, std::ptr::null_mut(), Some(focus_proc), 0, 0, WINEVENT_OUTOFCONTEXT);
     SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, std::ptr::null_mut(), Some(focus_proc), 0, 0, WINEVENT_OUTOFCONTEXT);
     focus_changed(GetForegroundWindow() as usize, 0, 0);
@@ -229,13 +237,13 @@ unsafe fn main_loop(mutex: HANDLE, show_window: bool, self_test: Option<String>)
     schedule_update(hwnd);
     if show_window { window::show(); }
     if let Some(path) = self_test {
-        SELF_TEST.store(true, std::sync::atomic::Ordering::SeqCst);
+        SELF_TEST.store(true, Ordering::SeqCst);
         selftest::create_window();
         let target = hwnd as usize;
         std::thread::spawn(move || {
             let (report, ok) = selftest::drive();
             let _ = std::fs::write(&path, &report);
-            SELF_TEST_FAILED.store(!ok, std::sync::atomic::Ordering::SeqCst);
+            SELF_TEST_FAILED.store(!ok, Ordering::SeqCst);
             PostMessageW(target as HWND, WM_APP_QUIT, 0, 0);
         });
     }
@@ -251,11 +259,11 @@ unsafe fn main_loop(mutex: HANDLE, show_window: bool, self_test: Option<String>)
     // An open diagnostic session is closed and kept, to be sent another time.
     if let Some(service) = with_app(|a| a.diagnostics.clone()) { diagnostics::shutdown(&service); }
     if !mutex.is_null() { CloseHandle(mutex); }
-    if SELF_TEST_FAILED.load(std::sync::atomic::Ordering::SeqCst) { std::process::exit(1); }
+    if SELF_TEST_FAILED.load(Ordering::SeqCst) { std::process::exit(1); }
 }
 
-static SELF_TEST_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SELF_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SELF_TEST_FAILED: AtomicBool = AtomicBool::new(false);
+static SELF_TEST: AtomicBool = AtomicBool::new(false);
 
 fn load_layouts() -> (Vec<usize>, Arc<Vec<KeyboardLayout>>) {
     let (hkls, layouts): (Vec<usize>, Vec<KeyboardLayout>) =
@@ -287,7 +295,7 @@ fn worker(jobs: Receiver<Job>, hwnd: usize) {
                     None => (None, Some("layout not known")),
                     Some(r) if !detector.may_correct(&r) => (None, Some("dictionaries see no other layout")),
                     Some(r) => match detector.correction(&r, &job.check.context) {
-                        Some(s) => (Some((s.replacement, s.target.id.clone())), None),
+                        Some(s) => (Some(Decision::new(job.check.version, s)), None),
                         None => (None, Some("no correction")),
                     },
                 }
@@ -330,7 +338,8 @@ fn token_elevated(process: HANDLE) -> Option<bool> {
 /// Windows drops input that a normal program sends to an administrator's window. Held
 /// keys would be lost there, so Yasno stays out of such windows.
 fn is_elevated(pid: u32) -> bool {
-    if token_elevated(unsafe { GetCurrentProcess() }) == Some(true) { return false; }
+    static OWN: OnceLock<bool> = OnceLock::new();
+    if *OWN.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }) == Some(true)) { return false; }
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process.is_null() { return true; }
@@ -340,7 +349,20 @@ fn is_elevated(pid: u32) -> bool {
     }
 }
 
-fn own_process() -> String { process_name(unsafe { GetCurrentProcessId() }).unwrap_or_default() }
+fn own_process() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| process_name(unsafe { GetCurrentProcessId() }).unwrap_or_default())
+}
+
+/// The keyboard hook was called since the last check, for any key, Yasno's own included.
+static HOOK_CALLED: AtomicBool = AtomicBool::new(false);
+
+/// A letter, a digit, Space, Enter or Backspace went down since this was asked last, as Windows
+/// itself keeps count. Every key is asked: asking is what clears its mark.
+fn typed_since_last_asked() -> bool {
+    [VK_BACK, VK_RETURN, VK_SPACE].into_iter().chain(0x30..=0x39).chain(0x41..=0x5A)
+        .fold(false, |typed, vk| unsafe { GetAsyncKeyState(vk as i32) } & 1 != 0 || typed)
+}
 
 impl App {
     fn layout_id(&mut self) -> Option<String> {
@@ -348,6 +370,51 @@ impl App {
         self.target = Some(target);
         let hkl = layouts::current(target) as usize;
         self.hkls.iter().position(|&h| h == hkl).map(|i| self.engine.layouts()[i].id.clone())
+    }
+
+    fn install_keyboard_hook(&mut self) {
+        unsafe {
+            if self.keyboard_hook != 0 { UnhookWindowsHookEx(self.keyboard_hook as HHOOK); }
+            self.keyboard_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), GetModuleHandleW(std::ptr::null()), 0) as usize;
+        }
+    }
+
+    /// Windows removes a hook that answered too late and tells nobody: Ясно then did nothing until
+    /// it was started again. Keys that went down without the hook being called are the proof. Only
+    /// then is it installed again: that puts it before the hooks of other programs.
+    fn check_keyboard_hook(&mut self) {
+        let typed = typed_since_last_asked();
+        let called = HOOK_CALLED.swap(false, Ordering::Relaxed);
+        // An administrator's window: its keys never reach this hook.
+        if self.keyboard_hook != 0 && (!typed || called || self.elevated) { return; }
+        self.install_keyboard_hook();
+        // What was typed meanwhile is not known.
+        self.engine.caret_moved();
+        let installed = self.keyboard_hook != 0;
+        self.note("hook", || json!({"result": if installed { "installed again" } else { "failed" },
+                                    "reason": "keys were typed and the keyboard hook was not called"}));
+        self.flush();
+    }
+
+    /// The mouse hook, called for every movement of the pointer, is there only while a click matters.
+    fn sync_mouse_hook(&mut self) {
+        let wanted = self.engine.follows_clicks();
+        if wanted == (self.mouse_hook != 0) { return; }
+        unsafe {
+            if wanted {
+                self.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), GetModuleHandleW(std::ptr::null()), 0) as usize;
+            } else {
+                UnhookWindowsHookEx(self.mouse_hook as HHOOK);
+                self.mouse_hook = 0;
+            }
+        }
+    }
+
+    /// Inside a hook: the rest is done as soon as the hook has answered.
+    fn flush_later(&mut self) {
+        let pending = !self.outbox.is_empty() || self.engine.follows_clicks() != (self.mouse_hook != 0);
+        if !pending || self.flush_posted { return; }
+        self.flush_posted = unsafe { PostMessageW(self.hwnd, WM_APP_FLUSH, 0, 0) } != 0;
     }
 
     fn now() -> u64 { unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } }
@@ -432,6 +499,7 @@ impl App {
                 }
             }
         }
+        self.sync_mouse_hook();
     }
 
     /// Called from the hook: returns true when the key must not reach the application.
@@ -442,10 +510,7 @@ impl App {
         let layout = if source == yasno_core::engine::Source::User { self.layout_id() } else { None };
         let swallow = self.engine.key(key, source, Context { now: Self::now(), layout: layout.as_deref() });
         self.collect();
-        if !self.outbox.is_empty() && !self.flush_posted {
-            self.flush_posted = true;
-            unsafe { PostMessageW(self.hwnd, WM_APP_FLUSH, 0, 0); }
-        }
+        self.flush_later();
         swallow
     }
 
@@ -536,13 +601,41 @@ impl App {
     fn on_focus(&mut self, hwnd: usize, object: i32, child: i32) {
         // Browsers repeat focus events for the same field; only a real change resets.
         if self.last_focus == (hwnd, object, child) { return; }
+        let same_window = self.last_focus.0 == hwnd;
         self.last_focus = (hwnd, object, child);
         self.field_generation += 1;
         let _ = self.inspector.send(field::Request { generation: self.field_generation, describe: self.diagnostic.enabled });
+        // A suggestion highlighted under the field, or another field: UI Automation will say.
+        if same_window && self.engine.doubt_focus() { return; }
+        self.enter_field();
+    }
+
+    /// What has the focus now, as UI Automation sees it.
+    fn on_field(&mut self, field: field::Field) {
+        if field.generation != self.field_generation { return; }
+        if self.engine.doubts_focus() {
+            if field.same_field {
+                if let Some(mut description) = field.description {
+                    description["suggestion"] = json!(true);
+                    self.note("field", || description);
+                }
+                self.context_call(|e, ctx| e.focus_kept(ctx));
+                return;
+            }
+            self.enter_field();
+        }
+        // Nothing typed into a password field is kept, edited or recorded.
+        self.engine.set_redact((field.password || field.secret).then_some(SECRET));
+        self.engine.set_editable(!field.password);
+        if let Some(description) = field.description { self.note("field", || description); }
+    }
+
+    /// Another field, window or application has the focus.
+    fn enter_field(&mut self) {
         // The word typed before belongs to the field left behind: noted with its own rules.
         self.context_call(|e, ctx| e.focus_changed(ctx));
         // Until UI Automation has said what the new field is, nothing typed there is recorded.
-        self.engine.set_redact(Some("not recorded: field not checked yet"));
+        self.engine.set_redact(Some(NOT_CHECKED));
         self.engine.set_editable(false);
         self.reload_layouts_if_changed();
         let Some(target) = layouts::foreground() else { self.note("focus", || json!({"window": false})); return };
@@ -569,7 +662,7 @@ impl App {
         }
         if name == own_process() {
             // Yasno's own windows are left alone, except the self-test field, which stands in for any app.
-            self.excluded = !SELF_TEST.load(std::sync::atomic::Ordering::SeqCst);
+            self.excluded = !SELF_TEST.load(Ordering::SeqCst);
             self.elevated = false;
             self.apply_state();
             return;
@@ -613,6 +706,7 @@ fn focus_changed(hwnd: usize, object: i32, child: i32) {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    HOOK_CALLED.store(true, Ordering::Relaxed);
     if code == HC_ACTION as i32 {
         let k = &*(lparam as *const KBDLLHOOKSTRUCT);
         let down = wparam == WM_KEYDOWN as WPARAM || wparam == WM_SYSKEYDOWN as WPARAM;
@@ -623,7 +717,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && matches!(wparam as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
-        with_app(|app| app.engine.caret_moved());
+        with_app(|app| { app.engine.caret_moved(); app.collect(); app.flush_later(); });
     }
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
@@ -687,17 +781,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_APP_READY => {
             with_app(|app| app.engine.set_ready(true));
-            selftest::READY.store(true, std::sync::atomic::Ordering::SeqCst);
+            selftest::READY.store(true, Ordering::SeqCst);
             0
         }
         WM_APP_FIELD => {
             let field = Box::from_raw(lparam as *mut field::Field);
-            with_app(|app| if field.generation == app.field_generation {
-                // Nothing typed into a password field is kept, edited or recorded.
-                app.engine.set_redact((field.password || field.secret).then_some(SECRET));
-                app.engine.set_editable(!field.password);
-                if let Some(description) = field.description { app.note("field", || description); }
-            });
+            with_app(|app| app.on_field(*field));
             0
         }
         WM_APP_DIAGNOSTICS => {
@@ -711,7 +800,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 TIMER_PAUSE => { KillTimer(hwnd, TIMER_PAUSE); with_app(|app| app.context_call(|e, ctx| e.timer(Timer::Pause, ctx))); }
                 TIMER_WATCHDOG => { KillTimer(hwnd, TIMER_WATCHDOG); with_app(|app| app.context_call(|e, ctx| e.timer(Timer::Watchdog, ctx))); }
                 TIMER_UPDATE => { KillTimer(hwnd, TIMER_UPDATE); check_for_updates(true); }
-                TIMER_REFRESH => { with_app(|app| app.reload_layouts_if_changed()); window::refresh(); }
+                TIMER_REFRESH => { with_app(|app| { app.check_keyboard_hook(); app.reload_layouts_if_changed(); }); window::refresh(); }
                 _ => {}
             }
             0

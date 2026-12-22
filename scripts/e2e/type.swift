@@ -94,5 +94,7 @@ check("message, next paragraph", field: 3, open: "\n", expected: meant + meant)
 // The same keys on the Ukrainian layout: привет is прівет there, ты где is ти где.
 check("Russian on the Ukrainian layout", field: 3, open: "\n", on: "Ukrainian")
 check("Russian on the Ukrainian layout, words of both languages", field: 3, open: "\n", keys: "ns e;t ljvf ", on: "Ukrainian", expected: "ты уже дома ")
+// Nothing to correct: only the layout is wrong.
+check("Russian spelled alike on the Ukrainian layout", field: 3, open: "\n", keys: "rfr nfv ltkf ", on: "Ukrainian", expected: "как там дела ")
 launch.terminate()
 exit(failed ? 1 : 0)

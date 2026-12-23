@@ -55,3 +55,20 @@ fn the_daily_check_is_at_nine_in_the_evening_local_time() {
     assert!(missed_check(Some(yesterday), late, offset));
     assert!(missed_check(None, morning, offset));
 }
+
+/// Timers stand still while the computer sleeps, so the time of the next check is compared with the
+/// clock every few seconds instead.
+#[test]
+fn a_check_due_during_sleep_is_made_after_waking() {
+    let due = 1_800_000_000;
+    assert_eq!(at_tick(due, due - 1), Tick::Wait);
+    assert_eq!(at_tick(due, due), Tick::Check);
+    assert_eq!(at_tick(due, due + 30), Tick::Check);
+    // Woken long after: the network may not be up yet.
+    let woken = due + 9 * 3600;
+    let Tick::Postpone(later) = at_tick(due, woken) else { panic!("checked right after waking") };
+    assert_eq!(later, woken + 300);
+    assert_eq!(at_tick(later, later + 5), Tick::Check);
+    // The clock was set back: never further away than the next daily check.
+    assert_eq!(at_tick(due, due - 3 * 86_400), Tick::Postpone(due - 3 * 86_400 + 300));
+}

@@ -642,3 +642,40 @@ fn diagnostics_say_why_a_word_was_left_with_automatic_switching_off() {
     assert_eq!(notes[0]["reason"], "automatic switching off");
     assert_eq!(notes[0]["text"], "ghbdtn");
 }
+
+/// Win+L: the workstation locks while Win is down, and its release goes to the lock screen, which
+/// no hook sees. Ясно then took every key for a shortcut and did nothing until Win was pressed again.
+#[test]
+fn a_modifier_released_on_the_lock_screen_is_not_held_for_ever() {
+    let us = layouts::us();
+    let ctx = |now| Context { now, layout: Some(US) };
+    for (stuck, scan) in [(vk::LWIN, 0x5B), (vk::LCONTROL, 0x1D), (vk::LMENU, 0x38), (vk::RSHIFT, 0x36)] {
+        let mut engine = Engine::new(Arc::new(standard()));
+        engine.key(key(stuck, scan, true), Source::User, ctx(0));
+        engine.sync_modifiers(|k| k == stuck);
+        for k in keys("gh", &us, false) { engine.key(k, Source::User, ctx(10)); }
+        assert_ne!(engine.typing.word(), "gh", "{stuck:X} is really down");
+        engine.caret_moved();
+        // Windows says it is up.
+        engine.sync_modifiers(|_| false);
+        for k in keys("gh", &us, false) { engine.key(k, Source::User, ctx(20)); }
+        assert_eq!(engine.typing.word(), "gh", "{stuck:X} went up unseen");
+    }
+}
+
+/// Keys held for a check reach Windows only when they are sent again: what it says about them
+/// meanwhile is not news.
+#[test]
+fn modifiers_are_not_taken_back_while_keys_are_held() {
+    let us = layouts::us();
+    let ctx = |now| Context { now, layout: Some(US) };
+    let mut engine = Engine::new(Arc::new(standard()));
+    engine.key(key(vk::LSHIFT, LSHIFT_SCAN, true), Source::User, ctx(0));
+    for k in keys("hello ", &us, false) { engine.key(k, Source::User, ctx(10)); }
+    assert!(engine.holding());
+    engine.sync_modifiers(|_| false);
+    assert!(engine.follows_clicks());
+    engine.answer(Answer { version: engine.typing.version(), gated: true, correction: None, reason: None }, ctx(20));
+    engine.key(key(0x41, us.stroke('h').unwrap().key, true), Source::User, ctx(30));
+    assert_eq!(engine.typing.word(), "H");
+}

@@ -19,6 +19,14 @@ final class DictionaryTests: XCTestCase {
         }
     }
 
+    /// The detector orders the words by their bytes, which is the order of the words only then.
+    func testTheListsAreWrittenInComposedCharacters() {
+        for language in Language.allCases {
+            let decomposed = detector.vocabulary(language).keys.filter { !$0.utf8.elementsEqual($0.precomposedStringWithCanonicalMapping.utf8) }
+            XCTAssertEqual(decomposed, [], language.rawValue)
+        }
+    }
+
     func testTheWordsOfTheWebAreListed() {
         let english = ["internet", "online", "website", "email", "google", "facebook", "youtube", "twitter", "instagram",
                        "iphone", "android", "app", "blog", "podcast", "selfie", "emoji", "hashtag", "bitcoin", "wifi",

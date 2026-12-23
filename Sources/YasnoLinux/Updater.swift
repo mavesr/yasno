@@ -20,8 +20,20 @@ public final class Updater {
     let settings: Settings
     let queue = DispatchQueue(label: "yasno.update", qos: .utility)
     private var timer: DispatchSourceTimer?
-    public private(set) var busy = false
-    public private(set) var message = ""
+    /// Written on the update queue and shown by the window on the engine queue.
+    private var state = (busy: false, message: "")
+    private let stateLock = NSLock()
+    public private(set) var busy: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return state.busy }
+        set { stateLock.lock(); state.busy = newValue; stateLock.unlock() }
+    }
+    public private(set) var message: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return state.message }
+        set { stateLock.lock(); state.message = newValue; stateLock.unlock() }
+    }
+    /// Automatic checks in a row that could not reach GitHub, and when the next try is due.
+    private var networkRetries = 0
+    private var retryAt: Date?
     public var onChange: (() -> Void)?
     /// Called after the new copy is in place: the application restarts.
     public var onInstalled: ((URL) -> Void)?
@@ -58,16 +70,28 @@ public final class Updater {
         return lastCheck < latest
     }
 
+    /// An automatic check that could not reach GitHub (Wi-Fi not up yet after wake) is tried again
+    /// after 15 and 60 minutes instead of waiting a day, as on the Mac.
+    static let networkRetryDelays: [TimeInterval] = [900, 3600]
+
+    /// When the next automatic check is due: a retry, a missed 21:00 a few minutes from now, or the next 21:00.
+    static func nextFire(now: Date, lastCheck: Date?, retry: Date?, catchUp: TimeInterval = 300, calendar: Calendar = .current) -> Date {
+        if let retry, retry > now { return min(retry, nextCheck(after: now, calendar: calendar)) }
+        return missedCheck(lastCheck: lastCheck, now: now, calendar: calendar) ? now.addingTimeInterval(catchUp)
+            : nextCheck(after: now, calendar: calendar)
+    }
+
     public func schedule() {
         queue.async { [self] in
             timer?.cancel(); timer = nil
             guard available, settings.values.automaticUpdates else { return }
             let now = Date()
-            let fire = Self.missedCheck(lastCheck: settings.values.lastUpdateCheck, now: now)
-                ? now.addingTimeInterval(TimeInterval(ProcessInfo.processInfo.environment["YASNO_UPDATE_DELAY"] ?? "") ?? 300)
-                : Self.nextCheck(after: now)
+            let fire = Self.nextFire(now: now, lastCheck: settings.values.lastUpdateCheck, retry: retryAt,
+                                     catchUp: TimeInterval(ProcessInfo.processInfo.environment["YASNO_UPDATE_DELAY"] ?? "") ?? 300)
             let source = DispatchSource.makeTimerSource(queue: queue)
-            source.schedule(deadline: .now() + max(fire.timeIntervalSince(now), 1), leeway: .seconds(60))
+            // By the clock on the wall: the other one stands still while the computer sleeps, and a
+            // laptop closed for the night checked hours after 21:00 of its own time.
+            source.schedule(wallDeadline: .now() + max(fire.timeIntervalSince(now), 1), leeway: .seconds(60))
             source.setEventHandler { [weak self] in self?.check(automatic: true) }
             source.resume()
             timer = source
@@ -84,6 +108,15 @@ public final class Updater {
             do { result = .success(try latestNewer(current: YasnoVersion.current)) }
             catch let error as UpdateError { result = .failure(error) }
             catch { result = .failure(.network("\(error)")) }
+            if automatic, case .failure(.network) = result, networkRetries < Self.networkRetryDelays.count {
+                // Not recorded as a check: a missed 21:00 stays missed.
+                retryAt = Date().addingTimeInterval(Self.networkRetryDelays[networkRetries])
+                networkRetries += 1
+                busy = false; message = ""; onChange?()
+                schedule()
+                return
+            }
+            networkRetries = 0; retryAt = nil
             settings.update { $0.lastUpdateCheck = Date() }
             switch result {
             case .success(nil):

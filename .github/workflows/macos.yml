@@ -2,6 +2,8 @@ name: macOS
 
 on:
   push:
+    # Not for release tags: they are pushed for commits already checked, and a tag has no path filter.
+    branches: ["**"]
     paths: ["Sources/SwitchApp/**", "Sources/SwitchCore/**", "Tests/**", "scripts/e2e/**", ".github/workflows/macos.yml"]
   workflow_dispatch:
 

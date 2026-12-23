@@ -82,6 +82,25 @@ fn latest_check(now: i64, offset: i64) -> i64 {
 /// The first `CHECK_HOUR`:00 local strictly after `now`.
 pub fn next_check(now: i64, offset: i64) -> i64 { latest_check(now, offset) + DAY }
 
+/// A check that has to wait for the network after start or waking, in seconds.
+pub const SETTLE: i64 = 300;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tick {
+    Wait,
+    Check,
+    /// The computer slept past the time: check at this one instead.
+    Postpone(i64),
+}
+
+/// What to do about a check due at `due`, asked every few seconds. A timer set for the evening
+/// stands still while the computer sleeps and comes hours late, or in the next night.
+pub fn at_tick(due: i64, now: i64) -> Tick {
+    if now < due - DAY - SETTLE { return Tick::Postpone(now + SETTLE); }
+    if now < due { return Tick::Wait; }
+    if now - due > 120 { Tick::Postpone(now + SETTLE) } else { Tick::Check }
+}
+
 /// A check at `CHECK_HOUR`:00 was missed: the computer was off or Yasno was not running.
 pub fn missed_check(last: Option<i64>, now: i64, offset: i64) -> bool {
     last.is_none_or(|last| last < latest_check(now, offset))

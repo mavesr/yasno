@@ -2,6 +2,8 @@ name: Linux
 
 on:
   push:
+    # Not for release tags: they are pushed for commits already checked, and a tag has no path filter.
+    branches: ["**"]
     paths: ["Sources/SwitchCore/**", "Sources/YasnoLinux/**", "Sources/CYasnoLinux/**", "Sources/LinuxApp/**", "Tests/LinuxAppTests/**", "linux/**", "Package.swift", ".github/workflows/linux.yml"]
   pull_request:
     paths: ["Sources/SwitchCore/**", "Sources/YasnoLinux/**", "Sources/CYasnoLinux/**", "Sources/LinuxApp/**", "Tests/LinuxAppTests/**", "linux/**", "Package.swift", ".github/workflows/linux.yml"]

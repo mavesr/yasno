@@ -22,7 +22,8 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 const WM_PREPARE: u32 = WM_APP + 40;
 const WM_STATE: u32 = WM_APP + 41;
 /// wparam: 1 start diagnostics, 0 stop them, 2 focus the password field, 3 the plain one,
-/// 4 take the keyboard hook away, as Windows does to a hook that answered too late.
+/// 4 take the keyboard hook away, as Windows does to a hook that answered too late, 5 put it back,
+/// 6 take the tray icon away, as Explorer does when it is restarted.
 const WM_DIAGNOSE: u32 = WM_APP + 42;
 static STATE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
@@ -91,14 +92,19 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 }); }
                 0 => { with_app(|a| { let _ = a.diagnostics.send(super::diagnostics::Command::Stop { send: false, why: "self-test" }); }); }
                 4 => { with_app(|a| { UnhookWindowsHookEx(a.keyboard_hook as HHOOK); }); }
+                5 => { with_app(|a| a.install_keyboard_hook()); }
+                6 => { if let Some(main) = with_app(|a| a.hwnd) { super::remove_tray_icon(main); } }
                 2 => { SetFocus(PASSWORD.load(Ordering::SeqCst) as HWND); }
                 _ => { SetFocus(EDIT.load(Ordering::SeqCst) as HWND); }
             }
             0
         }
         WM_STATE => {
-            let state = with_app(|a| format!("status={:?} monitoring={} corrections={} detail={:?} mouse={} diagnostics={}",
+            // Asked with the app free: the hooks are called while Explorer answers.
+            let tray = with_app(|a| a.hwnd).is_some_and(super::has_tray_icon);
+            let state = with_app(|a| format!("status={:?} monitoring={} corrections={} detail={:?} mouse={} tray={} diagnostics={}",
                                              a.status(), a.monitoring(), a.corrections(), a.detail, a.mouse_hook != 0,
+                                             tray,
                                              a.diagnostic.enabled)).unwrap_or_default();
             if let Ok(mut s) = STATE.lock() { *s = state; }
             0
@@ -209,6 +215,9 @@ pub fn drive() -> (String, bool) {
     ok &= pass;
     let (hooks, pass) = hook_cases(window);
     report += &hooks;
+    ok &= pass;
+    let (lost, pass) = lost_event_cases(window);
+    report += &lost;
     ok &= pass;
     let (diagnostics, pass) = diagnostics_case(window);
     report += &diagnostics;
@@ -360,6 +369,36 @@ fn hook_cases(window: HWND) -> (String, bool) {
     press(&strokes("ghbdtn ", false), 40);
     std::thread::sleep(Duration::from_millis(1500));
     check("the hook comes back by itself", text() == "привет ", format!("{:?} {}", text(), state(window)));
+    (report, ok)
+}
+
+/// What Windows does behind Ясно's back: a modifier released where no hook sees it (the lock screen
+/// after Win+L), and Explorer restarted without the tray icon.
+fn lost_event_cases(window: HWND) -> (String, bool) {
+    let mut report = String::new();
+    let mut ok = true;
+    let mut check = |name: &str, pass: bool, detail: String| {
+        ok &= pass;
+        report += &format!("{} lost events: {name}{}\n", if pass { "PASS" } else { "FAIL" }, if pass { String::new() } else { format!(" ({detail})") });
+    };
+    unsafe { SendMessageW(window, WM_PREPARE, 0, hkl_of(US) as LPARAM); }
+    std::thread::sleep(Duration::from_millis(400));
+    // The scan code of the left Ctrl.
+    press(&[key(0x1D, false)], 40);
+    unsafe { SendMessageW(window, WM_DIAGNOSE, 4, 0); }
+    press(&[key(0x1D, true)], 40);
+    unsafe { SendMessageW(window, WM_DIAGNOSE, 5, 0); }
+    press(&strokes("ghbdtn ", false), 40);
+    std::thread::sleep(Duration::from_millis(1500));
+    check("words are corrected after a Ctrl released unseen", text() == "привет ", format!("{:?} {}", text(), state(window)));
+
+    let has_icon = || state(window).contains("tray=true");
+    if !has_icon() { return (report + "SKIP lost events: no taskbar here\n", ok); }
+    unsafe { SendMessageW(window, WM_DIAGNOSE, 6, 0); }
+    check("the icon is gone", !has_icon(), state(window));
+    unsafe { PostMessageW(HWND_BROADCAST, super::taskbar_created(), 0, 0); }
+    std::thread::sleep(Duration::from_millis(1500));
+    check("the icon is back after the taskbar was made anew", has_icon(), state(window));
     (report, ok)
 }
 

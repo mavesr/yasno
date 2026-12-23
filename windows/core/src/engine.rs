@@ -95,7 +95,7 @@ pub enum Output {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Timer {
-    /// Typing stopped on a short word (search fields get no Space).
+    /// Typing stopped in a word (search fields get no Space).
     Pause,
     /// Held input is released if nothing moves it on.
     Watchdog,
@@ -591,6 +591,18 @@ impl Engine {
             _ => return,
         };
         if key.down { set.insert(key.vk); } else { set.remove(&key.vk); }
+    }
+
+    /// Modifiers known as down that Windows says are up. Their release never reached the hook: Win+L
+    /// ends on the lock screen, Ctrl+Shift+Esc and a consent prompt in a window of an administrator.
+    /// Every key would count as a shortcut until the same modifier is pressed again. While keys are
+    /// held Windows does not know about them yet, so nothing is compared.
+    pub fn sync_modifiers(&mut self, is_down: impl Fn(u16) -> bool) {
+        if self.holding() { return; }
+        for set in [&mut self.ctrl, &mut self.alt, &mut self.win] { set.retain(|&k| is_down(k)); }
+        let shifts = self.shifts.len();
+        self.shifts.retain(|&k| is_down(k));
+        if self.shifts.len() != shifts { self.gesture.reset(); }
     }
 
     /// The key reaches the application now (as itself or as text): the model follows it.

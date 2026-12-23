@@ -76,6 +76,26 @@ final class TypingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Double(score.fixed) / Double(score.fixed + score.kept), 0.95)
     }
 
+    /// A Bluetooth keyboard gone with Ctrl down never sends its release.
+    func testAKeyboardGoneWithAModifierDownDoesNotStopCorrections() {
+        for modifier in [KeyCodes.leftCtrl, KeyCodes.leftShift] {
+            let rig = TypingRig()
+            rig.settings.update { $0.lastManualCyrillic = "xkb:ru" }
+            var random = SystemRandomNumberGenerator()
+            rig.type("привет", meaning: rig.layout("xkb:ru"), random: &random)
+            let before = rig.desktop.selections
+            rig.event(modifier, 1); rig.sleep(0.05)
+            rig.hub.releaseDelivered()
+            rig.settle()
+            // Shift let go like this is no tap.
+            XCTAssertEqual(rig.desktop.selections, before)
+            rig.desktop.clear(); rig.desktop.userSelects(0); rig.click()
+            rig.type("спасибо ", meaning: rig.layout("xkb:ru"), random: &random)
+            rig.settle()
+            XCTAssertEqual(rig.desktop.field, "спасибо ", "modifier \(modifier)")
+        }
+    }
+
     func testUkrainianTypedOnEnglishLayoutIsFixed() {
         let (score, failures) = run(Self.ukrainian, meaning: "xkb:ua", startingIn: "xkb:us")
         print("uk on us: fixed \(score.fixed) kept \(score.kept) garbled \(score.garbled.count)\n  " + failures.joined(separator: "\n  "))

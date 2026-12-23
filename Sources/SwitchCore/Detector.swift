@@ -85,8 +85,8 @@ public final class Detector {
         // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
         if let url = list, let text = try? String(contentsOf: url, encoding: .utf8) {
             // Line by line, and by bytes. Looking for the ends of characters took longer than all the
-            // rest, and an array of the lines of four languages at once left 15 MB that the
-            // allocator of macOS never gives back.
+            // rest, and arrays of the lines of four languages at once left 10 to 15 MB that the
+            // allocator of macOS holds on to after they are freed.
             let newline = UInt8(ascii: "\n")
             var rest = text.utf8[...], index = -1
             while let start = rest.firstIndex(where: { $0 != newline }) {

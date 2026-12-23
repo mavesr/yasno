@@ -39,7 +39,7 @@ pub struct Check {
     pub run: String,
     pub while_typing: bool,
     pub live_converted: bool,
-    /// Typing stopped on a two- or three-letter word (search fields get no Space).
+    /// Typing stopped on the word (search fields get no Space).
     pub paused: bool,
 }
 
@@ -143,9 +143,10 @@ impl Typing {
                 while_typing, live_converted: self.live_converted, paused: false }
     }
 
-    /// Called when typing stopped for 0.6 s: a short unfinished word is checked as complete.
+    /// Called when typing stopped for 0.6 s: an unfinished word is checked as complete. A short
+    /// one, or one close to a native word (реьд, html), waits for its end while it is typed.
     pub fn pause_check(&self) -> Option<Check> {
-        if !self.suffix.is_empty() || self.live_converted || !(2..=3).contains(&count(&self.text)) { return None; }
+        if !self.suffix.is_empty() || self.live_converted || count(&self.text) < 2 { return None; }
         Some(Check { paused: true, ..self.check(true) })
     }
 

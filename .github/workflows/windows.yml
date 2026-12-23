@@ -2,6 +2,8 @@ name: Windows
 
 on:
   push:
+    # Not for release tags: they are pushed for commits already checked, and a tag has no path filter.
+    branches: ["**"]
     paths: ["windows/**", "Sources/SwitchCore/Resources/**", "Sources/SwitchValidation/Resources/**", ".github/workflows/windows.yml"]
   pull_request:
     paths: ["windows/**", "Sources/SwitchCore/Resources/**", "Sources/SwitchValidation/Resources/**", ".github/workflows/windows.yml"]

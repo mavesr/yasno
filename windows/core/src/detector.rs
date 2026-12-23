@@ -74,9 +74,10 @@ impl<'q> Query<'q> {
     pub fn ignoring(self, ignored: &'q HashSet<String>) -> Self { Query { ignored, ..self } }
 }
 
+/// The words are pieces of the lists built into the executable, not copies of them.
 struct Storage {
-    ranks: HashMap<Language, HashMap<String, u32>>,
-    sorted_words: HashMap<Language, Vec<String>>,
+    ranks: HashMap<Language, HashMap<&'static str, u32>>,
+    sorted_words: HashMap<Language, Vec<&'static str>>,
     /// The rank of each word of `sorted_words`, in the same order.
     sorted_ranks: HashMap<Language, Vec<u32>>,
     /// Spellings listed with capitals beyond the first letter (PDF, iPhone).
@@ -89,7 +90,7 @@ struct Storage {
     authored: HashMap<Language, HashSet<String>>,
     /// Rare forms listed after the fifty thousand words, lowercased: valid words whose keys
     /// spell a listed word of another layout (мислі, мысли). Known, without a rank.
-    forms: HashMap<Language, HashSet<String>>,
+    forms: HashMap<Language, HashSet<&'static str>>,
 }
 
 static EN: &str = include_str!("../../../Sources/SwitchCore/Resources/en.txt");
@@ -100,6 +101,13 @@ static EN_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/en-sup
 static DE_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/de-supplemental.txt");
 static RU_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/ru-supplemental.txt");
 static UK_SUP: &str = include_str!("../../../Sources/SwitchCore/Resources/uk-supplemental.txt");
+
+/// A listed word in lowercase, as nearly all of them are written. The few others are kept for good:
+/// the lists are read once.
+fn lowercased(listed: &'static str) -> &'static str {
+    let lower = listed.to_lowercase();
+    if lower == listed { listed } else { Box::leak(lower.into_boxed_str()) }
+}
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).filter(|l| !l.is_empty())
@@ -118,7 +126,8 @@ fn storage() -> &'static Storage {
                 Language::Russian => (RU, RU_SUP),
                 Language::Ukrainian => (UK, UK_SUP),
             };
-            let mut words: HashMap<String, u32> = HashMap::with_capacity(60_000);
+            // Fifty thousand and the supplement: one more thousand would double the table.
+            let mut words: HashMap<&'static str, u32> = HashMap::with_capacity(57_000);
             let (mut cased, mut capitals, mut digits, mut added, mut rare) =
                 (HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new(), HashSet::new());
             // The list scripts/build-dictionaries.py builds: one word on a line, the most
@@ -126,12 +135,12 @@ fn storage() -> &'static Storage {
             // rare forms, which have none. A word written with capitals beyond its first
             // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
             for (index, listed) in lines(base).enumerate() {
-                let word = listed.to_lowercase();
-                if !has_native_letters(&word, language) || words.contains_key(&word) { continue; }
+                let word = lowercased(listed);
+                if !has_native_letters(word, language) || words.contains_key(word) { continue; }
                 if index >= LIST_SIZE { rare.insert(word); continue; }
                 if word != listed && listed.chars().skip(1).any(is_uppercase) {
                     cased.insert(listed.to_string());
-                    if listed == listed.to_uppercase() { capitals.insert(word.clone()); }
+                    if listed == listed.to_uppercase() { capitals.insert(word.to_string()); }
                 }
                 words.insert(word, index as u32 + 1);
             }
@@ -151,25 +160,25 @@ fn storage() -> &'static Storage {
                     continue;
                 }
                 if !has_native_letters(listed, language) { continue; }
-                let word = listed.to_lowercase();
-                added.insert(word.clone());
+                let word = lowercased(listed);
+                added.insert(word.to_string());
                 let authored = fields.next().and_then(|f| f.parse::<u32>().ok());
                 if listed.chars().skip(1).any(is_uppercase) {
                     cased.insert(listed.to_string());
                     // With a rank it is an abbreviation; without one a word that is also
                     // written in capitals (IT, OK, HTML).
-                    if authored.is_some() && listed == listed.to_uppercase() { capitals.insert(word.clone()); }
+                    if authored.is_some() && listed == listed.to_uppercase() { capitals.insert(word.to_string()); }
                 }
-                if word.chars().any(is_number) { digits.insert(word.clone()); }
+                if word.chars().any(is_number) { digits.insert(word.to_string()); }
                 if let Some(authored) = authored {
-                    let current = words.get(&word).copied().unwrap_or(u32::MAX);
+                    let current = words.get(word).copied().unwrap_or(u32::MAX);
                     words.insert(word, current.min(authored));
                 } else {
                     words.entry(word).or_insert(10_000);
                 }
             }
-            rare.retain(|w: &String| !words.contains_key(w));
-            let mut sorted: Vec<String> = words.keys().cloned().collect();
+            rare.retain(|w| !words.contains_key(w));
+            let mut sorted: Vec<&'static str> = words.keys().copied().collect();
             sorted.sort_unstable();
             storage.sorted_ranks.insert(language, sorted.iter().map(|w| words[w]).collect());
             storage.sorted_words.insert(language, sorted);
@@ -221,7 +230,7 @@ impl Detector {
     pub fn count(&self, language: Language) -> usize { self.storage.ranks[&language].len() }
 
     /// Read-only word → frequency rank table, for validation tools.
-    pub fn vocabulary(&self, language: Language) -> &HashMap<String, u32> { &self.storage.ranks[&language] }
+    pub fn vocabulary(&self, language: Language) -> &HashMap<&'static str, u32> { &self.storage.ranks[&language] }
 
     pub fn rank(&self, word: &str, languages: &[Language]) -> Option<u32> {
         let lower = canonical(&word.to_lowercase());
@@ -235,7 +244,7 @@ impl Detector {
     /// spelling service knows (песках, українці).
     pub(crate) fn knows_form(&self, word: &str, languages: &[Language]) -> bool {
         let lower = canonical(&word.to_lowercase());
-        if languages.iter().any(|l| self.storage.forms[l].contains(&lower)) { return true; }
+        if languages.iter().any(|l| self.storage.forms[l].contains(lower.as_str())) { return true; }
         // The spelling service passes any string in capitals (РЕЬД, CCCH): ask for the word as
         // written in a sentence. It also takes the pieces around an English apostrophe as words
         // (it'e as it + e); the frequency list has the contractions.
@@ -774,7 +783,7 @@ impl Detector {
             let mut index = prefix_start(prefix, words);
             while index < words.len() && words[index].starts_with(prefix) {
                 if best.map_or(true, |b| ranks[index] < b)
-                    && (abbreviations || !self.storage.acronyms[language].contains(&words[index])) { best = Some(ranks[index]); }
+                    && (abbreviations || !self.storage.acronyms[language].contains(words[index])) { best = Some(ranks[index]); }
                 index += 1;
             }
         }
@@ -857,11 +866,11 @@ impl Detector {
             let prefix = canonical(&converted.to_lowercase());
             let confident = target.languages.iter().any(|l| {
                 let words = &self.storage.sorted_words[l];
-                let ranks = &self.storage.ranks[l];
+                let ranks = &self.storage.sorted_ranks[l];
                 let mut index = prefix_start(&prefix, words);
                 let mut matches = 0;
                 while index < words.len() && words[index].starts_with(&prefix) {
-                    if ranks.get(&words[index]).is_some_and(|&r| r <= 10_000) {
+                    if ranks[index] <= 10_000 {
                         matches += 1;
                         if matches == 2 { return true; }
                     }
@@ -1059,6 +1068,6 @@ impl<'w> NativeSlips<'w> {
 
 fn letters_of(s: &str) -> String { letters(s) }
 
-fn prefix_start(prefix: &str, words: &[String]) -> usize {
-    words.partition_point(|w| w.as_str() < prefix)
+fn prefix_start(prefix: &str, words: &[&str]) -> usize {
+    words.partition_point(|w| *w < prefix)
 }

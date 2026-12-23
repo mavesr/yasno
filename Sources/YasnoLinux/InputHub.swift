@@ -339,12 +339,18 @@ public final class InputHub {
     /// keyboard unplugged (or a Bluetooth one gone) with a key down would otherwise leave it
     /// pressed there, repeating into the active window, and a remembered Shift would be pressed
     /// again after the next edit. A real release that arrives later is a harmless extra key-up.
+    /// The engine hears of the modifiers: it took every later letter for a Ctrl shortcut.
     func releaseDelivered() {
         lock.lock()
         let down = delivered
         delivered = []
         for key in down { sink.key(key, 0) }
         if !down.isEmpty { sink.sync() }
+        boundaryShift.reset()
         lock.unlock()
+        // No time: a Shift let go like this is not a tap.
+        for key in down where KeyCodes.modifiers.contains(key) {
+            observe?(InputEvent(source: .keyboard, type: InputEvent.keyType, code: key, value: 0, time: .infinity), 0, nil)
+        }
     }
 }

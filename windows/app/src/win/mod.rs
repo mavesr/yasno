@@ -41,6 +41,7 @@ use serde_json::{json, Map, Value};
 use yasno_core::diagnostics::{State as DiagnosticState, SECRET};
 use yasno_core::engine::{Answer, Context, Effect, Engine, RawKey, Timer, NOT_CHECKED};
 use yasno_core::typing::{Check, Decision};
+use yasno_core::update::{at_tick, Tick};
 use yasno_core::{Detector, KeyboardLayout};
 
 use settings::Settings;
@@ -56,7 +57,6 @@ const WM_APP_QUIT: u32 = WM_APP + 9;
 const WM_APP_DIAGNOSTICS: u32 = WM_APP + 10;
 const TIMER_PAUSE: usize = 1;
 const TIMER_WATCHDOG: usize = 2;
-const TIMER_UPDATE: usize = 3;
 const TIMER_REFRESH: usize = 4;
 
 const MENU_OPEN: usize = 1;
@@ -69,6 +69,7 @@ const MENU_AUTOMATIC: usize = 7;
 const MENU_QUIT: usize = 9;
 
 const CLASS: &str = "YasnoTray";
+const TASKBAR_CLASS: &str = "YasnoTaskbar";
 
 struct Job {
     check: Check,
@@ -104,6 +105,10 @@ pub struct App {
     /// The diagnostic service, on its own thread, and its last reported state.
     diagnostics: Sender<diagnostics::Command>,
     pub diagnostic: DiagnosticState,
+    /// The icon is in the notification area; otherwise it is tried again every 5 s.
+    tray_shown: bool,
+    /// When the next automatic update check is due, in Unix seconds.
+    update_due: Option<i64>,
     pub update_busy: bool,
     /// Automatic checks in a row that could not reach GitHub.
     update_retries: u8,
@@ -222,9 +227,10 @@ unsafe fn main_loop(mutex: HANDLE, show_window: bool, self_test: Option<String>)
         hwnd, hkls, system_hkls: layouts::system_list().into_iter().map(|h| h as usize).collect(), engine, worker: sender, settings, ignored, outbox: Vec::new(), flush_posted: false,
         keyboard_hook: 0, mouse_hook: 0, target: None,
         excluded: false, elevated: false, last_app: None, field_generation: 0, last_focus: (0, 0, 0), inspector,
-        update_busy: false, update_retries: 0, update_message: String::new(), detail: String::new(), diagnostics: diagnostic_service, diagnostic,
+        tray_shown: false, update_due: None, update_busy: false, update_retries: 0, update_message: String::new(), detail: String::new(), diagnostics: diagnostic_service, diagnostic,
     }));
 
+    watch_taskbar(instance);
     add_tray_icon(hwnd);
     // Every key waits for this thread: a build or a game that takes all cores must not delay it.
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -234,7 +240,7 @@ unsafe fn main_loop(mutex: HANDLE, show_window: bool, self_test: Option<String>)
     SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, std::ptr::null_mut(), Some(focus_proc), 0, 0, WINEVENT_OUTOFCONTEXT);
     focus_changed(GetForegroundWindow() as usize, 0, 0);
     SetTimer(hwnd, TIMER_REFRESH, 5000, None);
-    schedule_update(hwnd);
+    schedule_update();
     if show_window { window::show(); }
     if let Some(path) = self_test {
         SELF_TEST.store(true, Ordering::SeqCst);
@@ -363,6 +369,9 @@ fn typed_since_last_asked() -> bool {
     [VK_BACK, VK_RETURN, VK_SPACE].into_iter().chain(0x30..=0x39).chain(0x41..=0x5A)
         .fold(false, |typed, vk| unsafe { GetAsyncKeyState(vk as i32) } & 1 != 0 || typed)
 }
+
+/// Whether Windows has this key down, before the event the hook is being told about.
+fn is_down(vk: u16) -> bool { unsafe { GetAsyncKeyState(vk as i32) < 0 } }
 
 impl App {
     fn layout_id(&mut self) -> Option<String> {
@@ -507,7 +516,9 @@ impl App {
         let source = input::source(k.dwExtraInfo);
         let key = RawKey { vk: k.vkCode as u16, scan: k.scanCode as u16, extended: k.flags & LLKHF_EXTENDED != 0,
                            down, time: k.time as u64 };
-        let layout = if source == yasno_core::engine::Source::User { self.layout_id() } else { None };
+        let user = source == yasno_core::engine::Source::User;
+        if user && down { self.engine.sync_modifiers(is_down); }
+        let layout = if user { self.layout_id() } else { None };
         let swallow = self.engine.key(key, source, Context { now: Self::now(), layout: layout.as_deref() });
         self.collect();
         self.flush_later();
@@ -726,16 +737,23 @@ unsafe extern "system" fn focus_proc(_: HWINEVENTHOOK, _: u32, hwnd: HWND, objec
     focus_changed(hwnd as usize, object, child);
 }
 
-fn schedule_update(hwnd: HWND) {
-    let Some((automatic, last)) = with_app(|a| (a.settings.automatic_updates, a.settings.last_update_check)) else { return };
-    unsafe {
-        if automatic { SetTimer(hwnd, TIMER_UPDATE, update::delay(last), None); } else { KillTimer(hwnd, TIMER_UPDATE); }
+fn schedule_update() {
+    with_app(|a| a.update_due = a.settings.automatic_updates.then(|| update::due(a.settings.last_update_check)));
+}
+
+/// Every 5 s: is the automatic check due? Compared with the clock, which goes on while the computer sleeps.
+fn update_tick(app: &mut App) -> bool {
+    let Some(due) = app.update_due else { return false };
+    match at_tick(due, update::now()) {
+        Tick::Wait => false,
+        Tick::Postpone(later) => { app.update_due = Some(later); false }
+        Tick::Check => { app.update_due = None; true }
     }
 }
 
 pub fn set_automatic_updates(on: bool) {
-    let Some(hwnd) = with_app(|a| { a.settings.automatic_updates = on; a.settings.save(); a.hwnd }) else { return };
-    schedule_update(hwnd);
+    with_app(|a| { a.settings.automatic_updates = on; a.settings.save(); });
+    schedule_update();
 }
 
 /// `Offline`: an automatic check could not reach GitHub (the network not up yet after wake).
@@ -799,8 +817,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             match wparam {
                 TIMER_PAUSE => { KillTimer(hwnd, TIMER_PAUSE); with_app(|app| app.context_call(|e, ctx| e.timer(Timer::Pause, ctx))); }
                 TIMER_WATCHDOG => { KillTimer(hwnd, TIMER_WATCHDOG); with_app(|app| app.context_call(|e, ctx| e.timer(Timer::Watchdog, ctx))); }
-                TIMER_UPDATE => { KillTimer(hwnd, TIMER_UPDATE); check_for_updates(true); }
-                TIMER_REFRESH => { with_app(|app| { app.check_keyboard_hook(); app.reload_layouts_if_changed(); }); window::refresh(); }
+                TIMER_REFRESH => {
+                    let (check, shown) = with_app(|app| {
+                        app.check_keyboard_hook();
+                        app.reload_layouts_if_changed();
+                        (update_tick(app), app.tray_shown)
+                    }).unwrap_or((false, true));
+                    if !shown { add_tray_icon(hwnd); }
+                    if check { check_for_updates(true); }
+                    window::refresh();
+                }
                 _ => {}
             }
             0
@@ -826,11 +852,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 false
             }).unwrap_or(false);
             window::refresh();
-            if retry { SetTimer(hwnd, TIMER_UPDATE, 3_600_000, None); return 0; }
+            if retry {
+                with_app(|a| a.update_due = a.settings.automatic_updates.then(|| update::now() + 3600));
+                return 0;
+            }
             if let UpdateResult::Installed(_, exe) = *result {
                 if start(&exe, &["--updated", "--background"]) { DestroyWindow(hwnd); return 0; }
             }
-            schedule_update(hwnd);
+            schedule_update();
             0
         }
         WM_APP_SHOW => { window::show(); 0 }
@@ -872,14 +901,48 @@ pub fn app_icon() -> HICON {
     }
 }
 
+fn taskbar_created() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
+/// Explorer forgets every icon when it is restarted (an update, a crash) and asks all top-level
+/// windows to add theirs again. The window that owns the icon is a message window, which gets no
+/// such messages, so a hidden one listens: Ясно kept running with no icon to reach it by.
+unsafe fn watch_taskbar(instance: *mut core::ffi::c_void) {
+    let class = wide(TASKBAR_CLASS);
+    let wc = WNDCLASSW { lpfnWndProc: Some(taskbar_proc), hInstance: instance, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+    RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class.as_ptr(), wide("Ясно").as_ptr(), WS_POPUP, 0, 0, 0, 0,
+                               std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+    // Started as an administrator, Ясно would not get the message of the normal Explorer.
+    ChangeWindowMessageFilterEx(hwnd, taskbar_created(), MSGFLT_ALLOW, std::ptr::null_mut());
+}
+
+unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        // Asked to close from outside (taskkill): the application quits, not this window alone.
+        WM_CLOSE => { if let Some(main) = with_app(|a| a.hwnd) { PostMessageW(main, WM_APP_QUIT, 0, 0); } 0 }
+        m if m == taskbar_created() => { if let Some(main) = with_app(|a| a.hwnd) { add_tray_icon(main); } 0 }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// At sign-in Ясно may be there before the taskbar: the icon that could not be added is tried again
+/// by the 5 s timer. The app is not borrowed while Explorer is asked: the hooks keep running.
 fn add_tray_icon(hwnd: HWND) {
     let mut data = tray_data(hwnd);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_APP_TRAY;
     data.hIcon = app_icon();
     data.szTip = tip(with_app(|a| a.settings.paused).unwrap_or(false));
-    unsafe { Shell_NotifyIconW(NIM_ADD, &data); }
+    // Adding an icon that is already there fails: then it is only brought up to date.
+    let shown = unsafe { Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0 };
+    with_app(|a| a.tray_shown = shown);
 }
+
+/// For the self-test: Explorer has the icon.
+fn has_tray_icon(hwnd: HWND) -> bool { unsafe { Shell_NotifyIconW(NIM_MODIFY, &tray_data(hwnd)) != 0 } }
 
 fn update_tray_tip(hwnd: HWND, paused: bool) {
     let mut data = tray_data(hwnd);

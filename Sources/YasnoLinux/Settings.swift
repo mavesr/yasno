@@ -32,14 +32,16 @@ public final class Settings {
     }
 
     let url: URL
-    private(set) public var values: Values
+    /// Read by the engine, the updater, the window and the analysis, each on its own thread.
+    public var values: Values { lock.lock(); defer { lock.unlock() }; return stored }
+    private var stored: Values
     private let lock = NSLock()
 
     public init(url: URL = Settings.defaultURL) {
         self.url = url
         if let data = try? Data(contentsOf: url), let decoded = try? Settings.decoder.decode(Values.self, from: data) {
-            values = decoded
-        } else { values = Values() }
+            stored = decoded
+        } else { stored = Values() }
     }
 
     public static var configDirectory: URL {
@@ -54,8 +56,8 @@ public final class Settings {
 
     public func update(_ change: (inout Values) -> Void) {
         lock.lock()
-        change(&values)
-        let snapshot = values
+        change(&stored)
+        let snapshot = stored
         lock.unlock()
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? Settings.encoder.encode(snapshot) { try? data.write(to: url, options: .atomic) }

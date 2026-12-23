@@ -38,11 +38,11 @@ public final class App {
         devices = sink.map { InputDevices(hub: hub, sink: $0) }
         updater = Updater(settings: settings)
         engine.onChange = { [weak self] in self?.post() }
-        updater.onChange = { [weak self] in self?.post() }
+        updater.onChange = { [weak self] in self?.postSoon() }
         updater.onInstalled = { [weak self] directory in self?.restart(into: directory) }
         let engineStall = hub.onStall
         hub.onStall = { [weak self] in engineStall?(); self?.stalled() }
-        diagnostics.onChange = { [weak self] in self?.engine.queue.async { self?.post() } }
+        diagnostics.onChange = { [weak self] in self?.postSoon() }
         diagnostics.onMessage = { text in Desktop.notify(title: "Диагностика ввода", body: text) }
         diagnostics.context = { [weak self] in self?.diagnosticContext() ?? [:] }
     }
@@ -71,7 +71,7 @@ public final class App {
     func started(background: Bool) {
         accessOK = sink != nil && InputDevices.accessible
         if Backends.isGnome, !Setup.gnomeExtensionInstalled { Setup.installGnomeExtension(resources: Setup.resources) }
-        engine.loadDetector { [weak self] in self?.post() }
+        engine.loadDetector { [weak self] in self?.postSoon() }
         engine.queue.async { [self] in
             if !x11Rules.isEmpty {
                 // Xorg picks up the virtual keyboard within a moment and may reset the layouts.
@@ -90,7 +90,7 @@ public final class App {
         timer.resume()
         self.timer = timer
         updater.schedule()
-        post()
+        postSoon()
     }
 
     /// Engine queue, every 0.7 s. What the refresh follows changes with a key or a click, and the
@@ -184,7 +184,12 @@ public final class App {
         return ("", "")
     }
 
-    func post() {
+    /// From any thread. The state belongs to the engine queue; reading it elsewhere while it
+    /// changed could crash.
+    private func postSoon() { engine.queue.async { [weak self] in self?.post() } }
+
+    /// Engine queue.
+    private func post() {
         let (status, statusDetail) = statusText
         let (hint, button) = setupHint
         let values = settings.values

@@ -159,6 +159,24 @@ fn short_word_converts_after_a_pause() {
     assert_eq!(f.layout.id, us.id);
 }
 
+/// A longer word that looks like the start of a native one waits for its end while typed. A
+/// search field gives it no Space: once typing stops it is checked as complete, as on the Mac.
+#[test]
+fn a_longer_word_that_waited_converts_after_a_pause() {
+    let d = Detector::default();
+    let (us, ru, uk) = (layouts::us(), layouts::russian(), layouts::ukrainian());
+    let mut f = Field::new(&d, vec![&us, &ru, &uk]);
+    f.layout = &ru;
+    f.keys(&us, "html");
+    assert_eq!(f.text, "реьд");
+    let check = f.t.pause_check().expect("a word of any length is checked once typing stops");
+    f.decide(check);
+    assert_eq!(f.text, "html");
+    assert_eq!(f.layout.id, us.id);
+    // Converted while typed, or finished with a Space: there is nothing left to check.
+    assert!(f.t.pause_check().is_none());
+}
+
 const RUSSIAN: &[&str] = &["привет как дела", "ты где", "мы уже дома", "и что ты думаешь", "ты не знаешь где он",
     "сегодня вечером буду дома", "он сказал что не может", "вы можете мне помочь", "Привет, как ты?", "давай завтра встретимся"];
 const UKRAINIAN: &[&str] = &["привіт як справи", "ти де зараз", "ми вже вдома", "і що ти думаєш", "сьогодні ввечері буду вдома",

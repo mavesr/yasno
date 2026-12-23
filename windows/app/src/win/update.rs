@@ -117,9 +117,8 @@ pub fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// Milliseconds until the next scheduled check.
-pub fn delay(last: Option<i64>) -> u32 {
+/// When the next scheduled check is due, in Unix seconds.
+pub fn due(last: Option<i64>) -> i64 {
     let (now, offset) = (now(), utc_offset());
-    let seconds = if update::missed_check(last, now, offset) { 300 } else { update::next_check(now, offset) - now };
-    (seconds.clamp(60, 86_400) * 1000) as u32
+    if update::missed_check(last, now, offset) { now + update::SETTLE } else { update::next_check(now, offset) }
 }

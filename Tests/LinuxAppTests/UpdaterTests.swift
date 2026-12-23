@@ -48,6 +48,46 @@ final class UpdaterTests: XCTestCase {
         XCTAssertTrue(Updater.missedCheck(lastCheck: nil, now: morning, calendar: calendar))
     }
 
+    func testACheckWithoutTheNetworkIsRetried() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Kyiv")!
+        func at(_ day: Int, _ hour: Int, _ minute: Int = 0) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: 11, day: day, hour: hour, minute: minute))!
+        }
+        // Missed while the computer slept: five minutes after waking, or when the retry is due.
+        XCTAssertEqual(Updater.nextFire(now: at(15, 9), lastCheck: at(13, 21), retry: nil, calendar: calendar), at(15, 9, 5))
+        XCTAssertEqual(Updater.nextFire(now: at(15, 9), lastCheck: at(13, 21), retry: at(15, 9, 15), calendar: calendar), at(15, 9, 15))
+        // A retry never pushes the evening check away.
+        XCTAssertEqual(Updater.nextFire(now: at(15, 20, 30), lastCheck: at(13, 21), retry: at(15, 21, 30), calendar: calendar), at(15, 21))
+        XCTAssertEqual(Updater.nextFire(now: at(15, 9), lastCheck: at(14, 21, 1), retry: nil, calendar: calendar), at(15, 21))
+    }
+
+    func testAFailedAutomaticCheckIsNotRecorded() {
+        setenv("YASNO_UPDATE_FEED", "file:///nonexistent/yasno-feed.json", 1)
+        defer { unsetenv("YASNO_UPDATE_FEED") }
+        let settings = Settings(url: work.appendingPathComponent("s.json"))
+        let updater = Updater(settings: settings, installDirectory: work)
+        updater.check(automatic: true)
+        updater.queue.sync {}
+        XCTAssertFalse(updater.busy)
+        XCTAssertEqual(updater.message, "")
+        XCTAssertNil(settings.values.lastUpdateCheck)
+        // Asked for by the user it says what is wrong, and counts.
+        updater.check()
+        updater.queue.sync {}
+        XCTAssertEqual(updater.message, Updater.describe(.network("")))
+        XCTAssertNotNil(settings.values.lastUpdateCheck)
+    }
+
+    func testSettingsAreReadWhileTheyChange() {
+        let settings = Settings(url: work.appendingPathComponent("s.json"))
+        DispatchQueue.concurrentPerform(iterations: 400) { index in
+            if index % 4 == 0 { settings.update { $0.excludedApps["app\(index)"] = "App"; $0.ignoredWords += "x" } }
+            else { _ = settings.isExcluded("app\(index)"); _ = settings.values.ignoredWords.count }
+        }
+        XCTAssertEqual(settings.values.ignoredWords.count, 100)
+    }
+
     // MARK: Install
 
     var work: URL!

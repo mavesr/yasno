@@ -49,89 +49,94 @@ public final class Detector {
 
     public init() { storage = Self.shared }
 
+    /// The words of one language, as `Storage` keeps them.
+    private struct Words {
+        let ranks: [String: Int], sorted: [String], sortedRanks: [Int32]
+        let spellings: Set<String>, acronyms: Set<String>, terms: Set<String>, authored: Set<String>, forms: Set<String>
+    }
+
+    /// Reads the four languages side by side: one after another they took 0.7 s after every start.
     private static func loadStorage() -> Storage {
-        var ranks: [Language: [String: Int]] = [:]
-        var sortedWords: [Language: [String]] = [:]
-        var counts: [Language: Int] = [:]
-        var spellings: [Language: Set<String>] = [:]
-        var acronyms: [Language: Set<String>] = [:]
-        var terms: [Language: Set<String>] = [:]
-        var authored: [Language: Set<String>] = [:]
-        var sortedRanks: [Language: [Int32]] = [:]
-        var forms: [Language: Set<String>] = [:]
-        for language in Language.allCases {
-            var words: [String: Int] = [:]
-            words.reserveCapacity(60_000)
-            var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = [], added: Set<String> = []
-            var rare: Set<String> = []
-            // The list scripts/build-dictionaries.py builds: one word on a line, the most
-            // common first. The line number is the rank. After the fifty thousandth line come
-            // rare forms, which have none. A word written with capitals beyond its first
-            // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
-            if let url = Bundle.module.url(forResource: language.rawValue, withExtension: "txt", subdirectory: "Resources"),
-               let text = try? String(contentsOf: url, encoding: .utf8) {
-                for (index, line) in text.split(separator: "\n").enumerated() {
-                    let listed = String(line), word = listed.lowercased()
-                    guard Self.hasNativeLetters(word, language: language), words[word] == nil else { continue }
-                    guard index < Self.listSize else { rare.insert(word); continue }
-                    words[word] = index + 1
-                    if word != listed, listed.dropFirst().contains(where: \.isUppercase) {
-                        cased.insert(listed)
-                        if listed == listed.uppercased() { capitals.insert(word) }
-                    }
-                }
+        let languages = Language.allCases
+        let files = languages.map { language in
+            [language.rawValue, language.rawValue + "-supplemental"].map {
+                Bundle.module.url(forResource: $0, withExtension: "txt", subdirectory: "Resources")
             }
-            // Small, authored additions and corrections. A line may give a rank: short
-            // tech words (ios, app) must rank as common to convert from three keys, where
-            // rarer matches are mostly accidents.
-            // Supplemental lines load after the base list, so a removal applies to it.
-            // A word listed with capitals beyond its first letter is also spelled that way
-            // (PDF, РФ, iPhone). A line that starts with # is a comment.
-            if let url = Bundle.module.url(forResource: language.rawValue + "-supplemental", withExtension: "txt", subdirectory: "Resources"),
-               let text = try? String(contentsOf: url, encoding: .utf8) {
-                for line in text.split(separator: "\n") where !line.hasPrefix("#") {
-                    let fields = line.split(separator: " ")
-                    guard let first = fields.first else { continue }
-                    let listed = String(first)
-                    // "-word" drops a listed word that is mostly typed by accident
-                    // in another layout: German 'nen is "тут" typed on ABC.
-                    if listed.hasPrefix("-") {
-                        let removed = String(listed.dropFirst())
-                        words.removeValue(forKey: removed); added.remove(removed)
-                        if capitals.remove(removed) != nil || cased.contains(where: { $0.lowercased() == removed }) {
-                            cased = cased.filter { $0.lowercased() != removed }
-                        }
-                        continue
-                    }
-                    guard Self.hasNativeLetters(listed, language: language) else { continue }
-                    let word = listed.lowercased()
-                    added.insert(word)
-                    let authored = fields.dropFirst().first.flatMap { Int($0) }
-                    if listed.dropFirst().contains(where: \.isUppercase) {
-                        cased.insert(listed)
-                        // With a rank it is an abbreviation; without one a word that is
-                        // also written in capitals (IT, OK, HTML).
-                        if authored != nil, listed == listed.uppercased() { capitals.insert(word) }
-                    }
-                    if word.contains(where: \.isNumber) { digits.insert(word) }
-                    if let authored {
-                        words[word] = min(words[word] ?? .max, authored)
-                    } else if words[word] == nil { words[word] = 10_000 }
-                }
-            }
-            spellings[language] = cased
-            acronyms[language] = capitals
-            terms[language] = digits
-            authored[language] = added
-            forms[language] = rare.filter { words[$0] == nil }
-            ranks[language] = words
-            let sorted = words.keys.sorted()
-            sortedWords[language] = sorted
-            sortedRanks[language] = sorted.map { Int32(clamping: words[$0]!) }
-            counts[language] = words.count
         }
-        return Storage(ranks: ranks, sortedWords: sortedWords, counts: counts, spellings: spellings, acronyms: acronyms,
-                       terms: terms, authored: authored, sortedRanks: sortedRanks, forms: forms)
+        var loaded: [Language: Words] = [:]
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: languages.count) { index in
+            let words = load(languages[index], list: files[index][0], supplement: files[index][1])
+            lock.lock(); loaded[languages[index]] = words; lock.unlock()
+        }
+        return Storage(ranks: loaded.mapValues(\.ranks), sortedWords: loaded.mapValues(\.sorted), counts: loaded.mapValues(\.ranks.count),
+                       spellings: loaded.mapValues(\.spellings), acronyms: loaded.mapValues(\.acronyms), terms: loaded.mapValues(\.terms),
+                       authored: loaded.mapValues(\.authored), sortedRanks: loaded.mapValues(\.sortedRanks), forms: loaded.mapValues(\.forms))
+    }
+
+    private static func load(_ language: Language, list: URL?, supplement: URL?) -> Words {
+        var words: [String: Int] = [:]
+        words.reserveCapacity(60_000)
+        var cased: Set<String> = [], capitals: Set<String> = [], digits: Set<String> = [], added: Set<String> = []
+        var rare: Set<String> = []
+        // The list scripts/build-dictionaries.py builds: one word on a line, the most
+        // common first. The line number is the rank. After the fifty thousandth line come
+        // rare forms, which have none. A word written with capitals beyond its first
+        // letter is spelled that way (iPhone), and one in capitals is an abbreviation (USA).
+        if let url = list, let text = try? String(contentsOf: url, encoding: .utf8) {
+            // Split by bytes: looking for the ends of characters took longer than all the rest.
+            for (index, line) in text.utf8.split(separator: UInt8(ascii: "\n")).enumerated() {
+                let listed = String(Substring(line)), word = listed.lowercased()
+                guard Self.hasNativeLetters(word, language: language), words[word] == nil else { continue }
+                guard index < Self.listSize else { rare.insert(word); continue }
+                words[word] = index + 1
+                if word != listed, listed.dropFirst().contains(where: \.isUppercase) {
+                    cased.insert(listed)
+                    if listed == listed.uppercased() { capitals.insert(word) }
+                }
+            }
+        }
+        // Small, authored additions and corrections. A line may give a rank: short
+        // tech words (ios, app) must rank as common to convert from three keys, where
+        // rarer matches are mostly accidents.
+        // Supplemental lines load after the base list, so a removal applies to it.
+        // A word listed with capitals beyond its first letter is also spelled that way
+        // (PDF, РФ, iPhone). A line that starts with # is a comment.
+        if let url = supplement, let text = try? String(contentsOf: url, encoding: .utf8) {
+            for line in text.split(separator: "\n") where !line.hasPrefix("#") {
+                let fields = line.split(separator: " ")
+                guard let first = fields.first else { continue }
+                let listed = String(first)
+                // "-word" drops a listed word that is mostly typed by accident
+                // in another layout: German 'nen is "тут" typed on ABC.
+                if listed.hasPrefix("-") {
+                    let removed = String(listed.dropFirst())
+                    words.removeValue(forKey: removed); added.remove(removed)
+                    if capitals.remove(removed) != nil || cased.contains(where: { $0.lowercased() == removed }) {
+                        cased = cased.filter { $0.lowercased() != removed }
+                    }
+                    continue
+                }
+                guard Self.hasNativeLetters(listed, language: language) else { continue }
+                let word = listed.lowercased()
+                added.insert(word)
+                let authored = fields.dropFirst().first.flatMap { Int($0) }
+                if listed.dropFirst().contains(where: \.isUppercase) {
+                    cased.insert(listed)
+                    // With a rank it is an abbreviation; without one a word that is
+                    // also written in capitals (IT, OK, HTML).
+                    if authored != nil, listed == listed.uppercased() { capitals.insert(word) }
+                }
+                if word.contains(where: \.isNumber) { digits.insert(word) }
+                if let authored {
+                    words[word] = min(words[word] ?? .max, authored)
+                } else if words[word] == nil { words[word] = 10_000 }
+            }
+        }
+        // The order of the bytes is the order of the words: the lists are written in composed characters.
+        let sorted = words.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+        return Words(ranks: words, sorted: sorted, sortedRanks: sorted.map { Int32(clamping: words[$0]!) },
+                     spellings: cased, acronyms: capitals, terms: digits, authored: added, forms: rare.filter { words[$0] == nil })
     }
 
     /// The number of ranked words in a frequency list.
@@ -227,19 +232,33 @@ public final class Detector {
     // Subtitle frequency lists contain foreign dialogue and abbreviations. Their presence
     // must not make Latin text Russian, or a word containing ы a valid Ukrainian word.
     private static func hasNativeLetters(_ word: String, language: Language) -> Bool {
-        let letters = word.lowercased().unicodeScalars.filter { CharacterSet.letters.contains($0) }
-        guard !letters.isEmpty else { return false }
-        return letters.allSatisfy { scalar in
-            switch language {
+        var found = false
+        for scalar in word.lowercased().unicodeScalars where isLetter(scalar) {
+            let native = switch language {
             case .english, .german:
-                return (0x61...0x7a).contains(scalar.value) || (0xc0...0x24f).contains(scalar.value) ||
-                       (0x1e00...0x1eff).contains(scalar.value)
+                (0x61...0x7a).contains(scalar.value) || (0xc0...0x24f).contains(scalar.value) || (0x1e00...0x1eff).contains(scalar.value)
             case .russian:
-                return (0x430...0x44f).contains(scalar.value) || scalar == "ё"
+                (0x430...0x44f).contains(scalar.value) || scalar == "ё"
             case .ukrainian:
-                return ((0x430...0x44f).contains(scalar.value) && !"ыэъ".unicodeScalars.contains(scalar)) ||
-                       "іїєґ".unicodeScalars.contains(scalar)
+                switch scalar {
+                case "ы", "э", "ъ": false
+                case "і", "ї", "є", "ґ": true
+                default: (0x430...0x44f).contains(scalar.value)
+                }
             }
+            guard native else { return false }
+            found = true
+        }
+        return found
+    }
+
+    /// A lowercase letter. CharacterSet is asked about the rare ones only: two million questions
+    /// to it were half of the time the dictionaries took to load.
+    private static func isLetter(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x61...0x7a, 0x430...0x45f: true
+        case 0..<0x80: false
+        default: CharacterSet.letters.contains(scalar)
         }
     }
 

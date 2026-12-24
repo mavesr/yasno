@@ -582,7 +582,6 @@ final class KeyboardMonitor {
                                                                 capsLock: event.flags.contains(.maskAlphaShift)) == true { settling = nil }
                 let late = tag != replayTag && settling.map { clock() < $0.until } == true ? settling?.layout : nil
                 lock.unlock()
-                if let late { Self.setText(event, layout: late) }
                 if let down { EventReplay.matchRelease(event, to: down, tag: tag == replayTag ? replayTag : releaseTag) }
                 if idle { return Unmanaged.passUnretained(event) }
             }

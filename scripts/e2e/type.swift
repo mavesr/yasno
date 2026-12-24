@@ -130,5 +130,7 @@ func sweep(_ name: String, busy: Double) {
 }
 sweep("next letter at any moment around the correction", busy: 0)
 sweep("next letter at any moment, the browser is busy", busy: 0.08)
+sweep("busy 20 ms", busy: 0.02)
+sweep("busy 200 ms", busy: 0.2)
 launch.terminate()
 exit(failed ? 1 : 0)

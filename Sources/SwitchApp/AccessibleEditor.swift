@@ -203,7 +203,9 @@ struct AccessibleEditor {
     /// with its first line already highlighted), or the one known holds another text. The text
     /// fields of the page are asked for the word just typed: it is the field only if no other one
     /// holds that word at its caret. Never on main: the browser walks the page once for the list.
-    func fieldBehind(_ token: KeyboardMonitor.Token, deadline: TimeInterval) -> AccessibleEditor? {
+    /// The page shows a key a moment after it was typed, and the Space that ends a word is asked
+    /// about at once, so the fields are asked again until one of them holds the word.
+    func fieldBehind(_ token: KeyboardMonitor.Token, deadline: TimeInterval, stillValid: () -> Bool) -> AccessibleEditor? {
         guard !standsForField, !(showsSuggestions ? holds(token) : canSelect),
               let page = Self.webArea(of: suggestion ?? element) else { return nil }
         let query: [String: Any] = ["AXSearchKey": "AXTextFieldSearchKey", "AXDirection": "AXDirectionNext",
@@ -212,16 +214,34 @@ struct AccessibleEditor {
         guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString,
                                                          query as CFDictionary, &raw) == .success,
               let fields = raw as? [AXUIElement] else { return nil }
-        let field = Self.only(fields) { element in
-            guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-            AXUIElementSetMessagingTimeout(element, 0.12)
-            return AccessibleEditor(element: element, pid: pid).holds(token)
+        // The field known already may be the right one that is only late.
+        let known = showsSuggestions && !fields.contains { CFEqual($0, element) } ? [element] : []
+        guard !known.isEmpty || !fields.isEmpty else { return nil }
+        for field in fields { AXUIElementSetMessagingTimeout(field, 0.12) }
+        let end = min(deadline, ProcessInfo.processInfo.systemUptime + Self.acknowledgementTimeout)
+        let found = Self.eventually(until: end, stillValid: stillValid) {
+            Self.only(known + fields) { element in
+                guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return AccessibleEditor(element: element, pid: pid).holds(token)
+            }
         }
-        guard let field else { return nil }
+        guard let field = found else { return nil }
         let editor = AccessibleEditor(element: field, pid: pid, showsSuggestions: true, suggestion: suggestion ?? element)
         guard !editor.isPassword else { return nil }
         editor.remember()
         return editor
+    }
+
+    /// Asks until there is an answer, less and less often.
+    static func eventually<Item>(until deadline: TimeInterval, stillValid: () -> Bool, _ find: () -> Item?) -> Item? {
+        var delay: TimeInterval = 0.002
+        while stillValid() {
+            if let item = find() { return item }
+            guard ProcessInfo.processInfo.systemUptime + delay < deadline else { return nil }
+            Thread.sleep(forTimeInterval: delay)
+            delay = min(delay * 2, 0.016)
+        }
+        return nil
     }
 
     /// The one item that matches. None when another matches too, or when one could not be asked.

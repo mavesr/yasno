@@ -532,7 +532,7 @@ final class AppModel: ObservableObject {
                 if !whileTyping { DispatchQueue.main.async { self.prepareWebFields(pid: token.pid, attempt: 8) } }
                 return
             }
-            if let field = editor.fieldBehind(token, deadline: deadline) { editor = field }
+            if let field = editor.fieldBehind(token, deadline: deadline, stillValid: { self.monitor.noInputSince(token.revision) }) { editor = field }
             let lookup = Trace.milliseconds(since: lookupStart)
             // Checked before any further AX request: a blocked field costs no canvas or panel lookup.
             if whileTyping, let blocked = self.liveBlocked, CFEqual(blocked.element, editor.element),
@@ -899,7 +899,7 @@ final class AppModel: ObservableObject {
                 if expectedToken == nil { switchOnly() }
                 return
             }
-            if let expectedToken, let field = editor.fieldBehind(expectedToken, deadline: deadline) { editor = field }
+            if let expectedToken, let field = editor.fieldBehind(expectedToken, deadline: deadline, stillValid: { self.monitor.noInputSince(revision) }) { editor = field }
             // A keystroke edit is undone with keystrokes too: such a field has nothing to read back.
             if editor.isCanvasTypingTarget || (!editor.showsSuggestions && receipt?.keystrokes != nil && receipt.map { CFEqual($0.editor.element, editor.element) } == true) {
                 // Some keys of the word may have gone to another field: nothing to erase by count.

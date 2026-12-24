@@ -111,4 +111,17 @@ final class AccessibleEditorTests: XCTestCase {
         XCTAssertNil(AccessibleEditor.only([1, 2, 3]) { $0 == 3 ? nil : $0 == 1 })
         XCTAssertNil(AccessibleEditor.only([Int]()) { _ in true })
     }
+
+    /// The Space that ends a word is asked about before the page shows it.
+    func testALateFieldIsAskedAgainUntilTheTimeIsUpOrMoreIsTyped() {
+        var asked = 0
+        let now = ProcessInfo.processInfo.systemUptime
+        XCTAssertEqual(AccessibleEditor.eventually(until: now + 5, stillValid: { true }) { asked += 1; return asked == 4 ? asked : nil }, 4)
+        asked = 0
+        XCTAssertNil(AccessibleEditor.eventually(until: now + 5, stillValid: { asked < 3 }) { () -> Int? in asked += 1; return nil })
+        XCTAssertEqual(asked, 3)
+        asked = 0
+        XCTAssertNil(AccessibleEditor.eventually(until: ProcessInfo.processInfo.systemUptime, stillValid: { true }) { () -> Int? in asked += 1; return nil })
+        XCTAssertEqual(asked, 1)
+    }
 }

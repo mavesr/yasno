@@ -89,6 +89,10 @@ final class KeyboardMonitor {
     private var lastProgress: UInt64 = 0
     private var gateOwner: UInt64?
     private var replayLayout: KeyboardLayout? // Snapshot of the selected layout for tap-side release.
+    /// The layout Ясно has just selected. The application in front hears of it a moment later and
+    /// reads the keys that come first in the old one («привtт»), so they carry their text for a while.
+    private var settling: (layout: KeyboardLayout, until: UInt64)? // Under lock.
+    static let settleTime: UInt64 = 500_000_000
     private var recentFailures: [UInt64] = [] // Main only.
     // A tap-side release or a disabled tap reports to main once. Until failOpen runs, later
     // releases belong to the same stall and must not count as separate failures.
@@ -178,9 +182,17 @@ final class KeyboardMonitor {
 
     func syncSource(_ id: String) {
         dispatchPrecondition(condition: .onQueue(.main))
+        lock.lock(); if settling?.layout.id != id { settling = nil }; lock.unlock()
         guard sourceID != id else { return }
         reset()
         sourceID = id
+    }
+
+    /// Ясно itself selected this layout, a moment ago.
+    func layoutSelected(_ id: String) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let layout = activeLayouts.first(where: { $0.id == id }) else { return }
+        lock.lock(); settling = (layout, clock() &+ Self.settleTime); lock.unlock()
     }
 
     func syncApplication(_ newPID: pid_t) {
@@ -296,9 +308,13 @@ final class KeyboardMonitor {
         // alone can silently retain the original tag. Give the copy our own source.
         if let replaySource { EventReplay.rebind(event, source: replaySource, tag: tag) }
         event.setIntegerValueField(.eventSourceUserData, value: tag)
+        if let layout { Self.setText(event, layout: layout) }
+    }
+
+    /// The key types what it stands for in `layout`, whichever layout the application has.
+    private static func setText(_ event: CGEvent, layout: KeyboardLayout) {
         if event.type == .keyDown || event.type == .keyUp,
-               event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty,
-               let layout {
+               event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty {
                 let key = UInt16(event.getIntegerValueField(.keyboardEventKeycode))
                 if let text = layout.character(key: key, shift: event.flags.contains(.maskShift),
                                                capsLock: event.flags.contains(.maskAlphaShift)) {
@@ -559,7 +575,14 @@ final class KeyboardMonitor {
                 // Invalidate delayed analysis as soon as navigation reaches the tap,
                 // even while the UI queue has not observed Enter yet.
                 if type == .keyDown && [36, 76, 48, 53, 123, 124, 125, 126].contains(key) { generation &+= 1 }
+                // Caps Lock, Globe or a shortcut may change the layout again.
+                if type == .flagsChanged, key != 56, key != 60 { settling = nil }
+                // An accent is put together with its letter by the application, from the keys alone.
+                if type == .keyDown, settling?.layout.isDeadKey(key: UInt16(key), shift: event.flags.contains(.maskShift),
+                                                                capsLock: event.flags.contains(.maskAlphaShift)) == true { settling = nil }
+                let late = tag != replayTag && settling.map { clock() < $0.until } == true ? settling?.layout : nil
                 lock.unlock()
+                if let late { Self.setText(event, layout: late) }
                 if let down { EventReplay.matchRelease(event, to: down, tag: tag == replayTag ? replayTag : releaseTag) }
                 if idle { return Unmanaged.passUnretained(event) }
             }

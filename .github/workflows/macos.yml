@@ -6,13 +6,17 @@ on:
     branches: ["**"]
     paths: ["Sources/SwitchApp/**", "Sources/SwitchCore/**", "Tests/**", "scripts/e2e/**", ".github/workflows/macos.yml"]
   workflow_dispatch:
+    inputs:
+      machine:
+        description: Another machine when GitHub has none of the usual ones free
+        default: macos-15
 
 permissions:
   contents: read
 
 jobs:
   browser:
-    runs-on: macos-15
+    runs-on: ${{ inputs.machine || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -49,7 +53,7 @@ jobs:
           status=0
           "$RUNNER_TEMP/type" "$PWD/scripts/e2e/page.html" "$RUNNER_TEMP/profile" || status=$?
           sleep 1
-          cut -c1-220 "$RUNNER_TEMP/trace.log" | tail -150
+          cut -c1-220 "$RUNNER_TEMP/trace.log"
           screencapture -x "$RUNNER_TEMP/screen.png" || true
           exit $status
       - uses: actions/upload-artifact@v4

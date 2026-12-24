@@ -15,7 +15,7 @@ func select(_ id: String) { if let source = layout(id) { print("select", id, TIS
 func wait(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 
 let codes: [Character: CGKeyCode] = [";": 41, "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
-    "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49, "\t": 48, "\n": 36]
+    "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49, "\t": 48, "\n": 36, "\u{1b}": 53]
 func type(_ text: String) {
     for character in text {
         for down in [true, false] {
@@ -89,6 +89,19 @@ func check(_ name: String, field index: Int, open: String, keys: String = keys, 
 check("plain field", field: 0, open: "")
 check("search that highlights a suggestion", field: 1, open: "\t")
 check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
+// Opened again and again: the field is a new one each time, and its first word is the hardest.
+// A word of three letters is corrected only by its Space, a longer one while it is typed.
+var missed: [String] = []
+for attempt in 0..<12 {
+    type("\u{1b}\n"); wait(0.7)
+    select("com.apple.keylayout.ABC"); wait(0.5)
+    let (keys, meant) = attempt % 2 == 0 ? ("rfr ", "как ") : ("ghbdtn ", "привет ")
+    type(keys); wait(1)
+    let text = fields().dropFirst(2).first ?? "?"
+    if text != meant { missed.append("\(attempt): \(text)") }
+}
+print(missed.isEmpty ? "PASS" : "FAIL", "first word of a search opened again |", missed)
+failed = failed || !missed.isEmpty
 check("message", field: 3, open: "\t")
 check("message, next paragraph", field: 3, open: "\n", expected: meant + meant)
 // The same keys on the Ukrainian layout: привет is прівет there, ты где is ти где.
@@ -96,5 +109,26 @@ check("Russian on the Ukrainian layout", field: 3, open: "\n", on: "Ukrainian")
 check("Russian on the Ukrainian layout, words of both languages", field: 3, open: "\n", keys: "ns e;t ljvf ", on: "Ukrainian", expected: "ты уже дома ")
 // Nothing to correct: only the layout is wrong.
 check("Russian spelled alike on the Ukrainian layout", field: 3, open: "\n", keys: "rfr nfv ltkf ", on: "Ukrainian", expected: "как там дела ")
+// The word is corrected after its fourth letter. The next letter comes at every moment around that:
+// during the edit, right after it and later. It must be typed in the new layout each time, also
+// when the browser is busy at that moment and hears of the new layout only after the letter.
+func sweep(_ name: String, busy: Double) {
+    type("\n"); wait(0.7)
+    var late: [String] = []
+    for pause in stride(from: 0.0, through: 0.3, by: 0.02) {
+        select("com.apple.keylayout.ABC"); wait(0.5)
+        type("ghbd"); wait(pause)
+        if busy > 0 { kill(launch.processIdentifier, SIGSTOP) }
+        type("t")
+        if busy > 0 { wait(busy); kill(launch.processIdentifier, SIGCONT) }
+        type("n "); wait(0.7)
+        let word = fields().last { !$0.isEmpty }?.split(separator: " ").last.map(String.init) ?? "?"
+        if word != "привет" { late.append("\(Int(pause * 1000)) ms: \(word)") }
+    }
+    print(late.isEmpty ? "PASS" : "FAIL", name, "|", late)
+    failed = failed || !late.isEmpty
+}
+sweep("next letter at any moment around the correction", busy: 0)
+sweep("next letter at any moment, the browser is busy", busy: 0.08)
 launch.terminate()
 exit(failed ? 1 : 0)

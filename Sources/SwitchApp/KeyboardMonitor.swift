@@ -577,6 +577,9 @@ final class KeyboardMonitor {
                 if type == .keyDown && [36, 76, 48, 53, 123, 124, 125, 126].contains(key) { generation &+= 1 }
                 // Caps Lock, Globe or a shortcut may change the layout again.
                 if type == .flagsChanged, key != 56, key != 60 { settling = nil }
+                // An accent is put together with its letter by the application, from the keys alone.
+                if type == .keyDown, settling?.layout.isDeadKey(key: UInt16(key), shift: event.flags.contains(.maskShift),
+                                                                capsLock: event.flags.contains(.maskAlphaShift)) == true { settling = nil }
                 let late = tag != replayTag && settling.map { clock() < $0.until } == true ? settling?.layout : nil
                 lock.unlock()
                 if let late { Self.setText(event, layout: late) }

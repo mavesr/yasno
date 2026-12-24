@@ -143,11 +143,11 @@ final class KeyboardMonitorStressTests: XCTestCase {
         let monitor = KeyboardMonitor(postEvent: { _ in }, currentSourceID: { ru.id }, currentPID: { 123 },
                                       secureInputEnabled: { false }, clock: { now })
         monitor.layouts = active; monitor.enabled = true
-        func text(flags: CGEventFlags = []) throws -> [UniChar] {
-            let down = try key(17, flags: flags)
+        func text(code: UInt16 = 17, flags: CGEventFlags = []) throws -> [UniChar] {
+            let down = try key(code, flags: flags)
             down.keyboardSetUnicodeString(stringLength: 1, unicodeString: [0x0074])
             XCTAssertNotNil(monitor.handleTapEvent(.keyDown, down))
-            _ = monitor.handleTapEvent(.keyUp, try key(17, flags: flags, down: false))
+            _ = monitor.handleTapEvent(.keyUp, try key(code, flags: flags, down: false))
             var count = 0, units = [UniChar](repeating: 0, count: 16)
             down.keyboardGetUnicodeString(maxStringLength: 16, actualStringLength: &count, unicodeString: &units)
             return Array(units.prefix(count))
@@ -168,6 +168,13 @@ final class KeyboardMonitorStressTests: XCTestCase {
         XCTAssertEqual(try text(), [0x0074])
         select(); monitor.syncSource(active[0].id)
         XCTAssertEqual(try text(), [0x0074])
+        // An accent and the letter after it are left to the application (t instead of e shows that).
+        let international = try XCTUnwrap(KeyboardLayout.installed(enabledOnly: false).first { $0.id == "com.apple.keylayout.USInternational-PC" })
+        monitor.layouts = active + [international]
+        monitor.syncSource(international.id); monitor.layoutSelected(international.id)
+        XCTAssertEqual(try text(code: 14), [0x0065])
+        _ = monitor.handleTapEvent(.keyDown, try key(39))
+        XCTAssertEqual(try text(code: 14), [0x0074])
         await flush()
     }
 

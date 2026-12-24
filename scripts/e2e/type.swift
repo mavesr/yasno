@@ -96,5 +96,17 @@ check("Russian on the Ukrainian layout", field: 3, open: "\n", on: "Ukrainian")
 check("Russian on the Ukrainian layout, words of both languages", field: 3, open: "\n", keys: "ns e;t ljvf ", on: "Ukrainian", expected: "ты уже дома ")
 // Nothing to correct: only the layout is wrong.
 check("Russian spelled alike on the Ukrainian layout", field: 3, open: "\n", keys: "rfr nfv ltkf ", on: "Ukrainian", expected: "как там дела ")
+// The word is corrected after its fourth letter. The next letter comes at every moment around that:
+// during the edit, right after it and later. It must be typed in the new layout each time.
+type("\n"); wait(0.7)
+var late: [String] = []
+for pause in stride(from: 0.0, through: 0.3, by: 0.01) {
+    select("com.apple.keylayout.ABC"); wait(0.5)
+    type("ghbd"); wait(pause); type("tn "); wait(0.7)
+    let word = fields().last { !$0.isEmpty }?.split(separator: " ").last.map(String.init) ?? "?"
+    if word != "привет" { late.append("\(Int(pause * 1000)) ms: \(word)") }
+}
+print(late.isEmpty ? "PASS" : "FAIL", "next letter at any moment around the correction |", late)
+failed = failed || !late.isEmpty
 launch.terminate()
 exit(failed ? 1 : 0)

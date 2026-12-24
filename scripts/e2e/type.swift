@@ -15,7 +15,7 @@ func select(_ id: String) { if let source = layout(id) { print("select", id, TIS
 func wait(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 
 let codes: [Character: CGKeyCode] = [";": 41, "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13,
-    "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49, "\t": 48, "\n": 36]
+    "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46, " ": 49, "\t": 48, "\n": 36, "\u{1b}": 53]
 func type(_ text: String) {
     for character in text {
         for down in [true, false] {
@@ -89,6 +89,19 @@ func check(_ name: String, field index: Int, open: String, keys: String = keys, 
 check("plain field", field: 0, open: "")
 check("search that highlights a suggestion", field: 1, open: "\t")
 check("search that opens with a suggestion highlighted", field: 2, open: "\t\n")
+// Opened again and again: the field is a new one each time, and its first word is the hardest.
+// A word of three letters is corrected only by its Space, a longer one while it is typed.
+var missed: [String] = []
+for attempt in 0..<12 {
+    type("\u{1b}\n"); wait(0.7)
+    select("com.apple.keylayout.ABC"); wait(0.5)
+    let (keys, meant) = attempt % 2 == 0 ? ("rfr ", "как ") : ("ghbdtn ", "привет ")
+    type(keys); wait(1)
+    let text = fields().dropFirst(2).first ?? "?"
+    if text != meant { missed.append("\(attempt): \(text)") }
+}
+print(missed.isEmpty ? "PASS" : "FAIL", "first word of a search opened again |", missed)
+failed = failed || !missed.isEmpty
 check("message", field: 3, open: "\t")
 check("message, next paragraph", field: 3, open: "\n", expected: meant + meant)
 // The same keys on the Ukrainian layout: привет is прівет there, ты где is ти где.

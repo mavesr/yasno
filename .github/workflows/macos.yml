@@ -14,20 +14,10 @@ jobs:
   browser:
     runs-on: macos-15
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        without: ["", "late", "field"] # Temporary: the same checks without each of the two fixes.
     steps:
       - uses: actions/checkout@v4
       - name: Versions
         run: sw_vers; swift --version; defaults read "/Applications/Google Chrome.app/Contents/Info.plist" CFBundleShortVersionString; csrutil status
-      - name: Without a fix
-        if: matrix.without != ''
-        run: |
-          if [ "${{ matrix.without }}" = late ]; then sed -i '' '/if let late { Self.setText/d' Sources/SwitchApp/KeyboardMonitor.swift
-          else sed -i '' 's/let end = min(deadline, ProcessInfo.processInfo.systemUptime + Self.acknowledgementTimeout)/let end = 0.0/' Sources/SwitchApp/AccessibleEditor.swift; fi
-          git diff --stat; test -n "$(git diff)"
       - name: Build Ясно
         run: YASNO_SIGNING_IDENTITY=- YASNO_APP_PATH="$RUNNER_TEMP/Ясно.app" ./scripts/build.sh
       - name: Permissions and layouts of this throwaway machine
@@ -65,6 +55,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: screen${{ matrix.without }}
+          name: screen
           path: ${{ runner.temp }}/screen.png
           if-no-files-found: ignore

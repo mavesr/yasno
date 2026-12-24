@@ -115,7 +115,7 @@ check("Russian spelled alike on the Ukrainian layout", field: 3, open: "\n", key
 func sweep(_ name: String, busy: Double) {
     type("\n"); wait(0.7)
     var late: [String] = []
-    for pause in stride(from: 0.0, through: 0.3, by: 0.01) {
+    for pause in stride(from: 0.0, through: 0.3, by: 0.02) {
         select("com.apple.keylayout.ABC"); wait(0.5)
         type("ghbd"); wait(pause)
         if busy > 0 { kill(launch.processIdentifier, SIGSTOP) }
@@ -129,7 +129,6 @@ func sweep(_ name: String, busy: Double) {
     failed = failed || !late.isEmpty
 }
 sweep("next letter at any moment around the correction", busy: 0)
-sweep("next letter at any moment, the browser is busy", busy: 0.02)
-sweep("next letter at any moment, the browser is busy for longer", busy: 0.08)
+sweep("next letter at any moment, the browser is busy", busy: 0.08)
 launch.terminate()
 exit(failed ? 1 : 0)

@@ -110,16 +110,26 @@ check("Russian on the Ukrainian layout, words of both languages", field: 3, open
 // Nothing to correct: only the layout is wrong.
 check("Russian spelled alike on the Ukrainian layout", field: 3, open: "\n", keys: "rfr nfv ltkf ", on: "Ukrainian", expected: "как там дела ")
 // The word is corrected after its fourth letter. The next letter comes at every moment around that:
-// during the edit, right after it and later. It must be typed in the new layout each time.
-type("\n"); wait(0.7)
-var late: [String] = []
-for pause in stride(from: 0.0, through: 0.3, by: 0.01) {
-    select("com.apple.keylayout.ABC"); wait(0.5)
-    type("ghbd"); wait(pause); type("tn "); wait(0.7)
-    let word = fields().last { !$0.isEmpty }?.split(separator: " ").last.map(String.init) ?? "?"
-    if word != "привет" { late.append("\(Int(pause * 1000)) ms: \(word)") }
+// during the edit, right after it and later. It must be typed in the new layout each time, also
+// when the browser is busy at that moment and hears of the new layout only after the letter.
+func sweep(_ name: String, busy: Double) {
+    type("\n"); wait(0.7)
+    var late: [String] = []
+    for pause in stride(from: 0.0, through: 0.3, by: 0.01) {
+        select("com.apple.keylayout.ABC"); wait(0.5)
+        type("ghbd"); wait(pause)
+        if busy > 0 { kill(launch.processIdentifier, SIGSTOP) }
+        type("t")
+        if busy > 0 { wait(busy); kill(launch.processIdentifier, SIGCONT) }
+        type("n "); wait(0.7)
+        let word = fields().last { !$0.isEmpty }?.split(separator: " ").last.map(String.init) ?? "?"
+        if word != "привет" { late.append("\(Int(pause * 1000)) ms: \(word)") }
+    }
+    print(late.isEmpty ? "PASS" : "FAIL", name, "|", late)
+    failed = failed || !late.isEmpty
 }
-print(late.isEmpty ? "PASS" : "FAIL", "next letter at any moment around the correction |", late)
-failed = failed || !late.isEmpty
+sweep("next letter at any moment around the correction", busy: 0)
+sweep("next letter at any moment, the browser is busy", busy: 0.02)
+sweep("next letter at any moment, the browser is busy for longer", busy: 0.08)
 launch.terminate()
 exit(failed ? 1 : 0)

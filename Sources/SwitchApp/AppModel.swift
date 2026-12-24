@@ -219,6 +219,7 @@ final class AppModel: ObservableObject {
         }
         lastSource = target.id
         monitor.syncSource(target.id)
+        monitor.layoutSelected(target.id)
         return true
     }
 

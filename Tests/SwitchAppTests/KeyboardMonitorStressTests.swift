@@ -135,6 +135,42 @@ final class KeyboardMonitorStressTests: XCTestCase {
         XCTAssertFalse(monitor.faulted)
     }
 
+    /// The application learns of a layout Ясно selected a moment after Ясно does, and would read
+    /// the next key in the old one: «привtт».
+    func testKeysRightAfterAnOwnLayoutChangeCarryTheirTextInTheNewLayout() async throws {
+        let active = try layouts(), ru = active[1]
+        var now: UInt64 = 1_000_000_000
+        let monitor = KeyboardMonitor(postEvent: { _ in }, currentSourceID: { ru.id }, currentPID: { 123 },
+                                      secureInputEnabled: { false }, clock: { now })
+        monitor.layouts = active; monitor.enabled = true
+        func text(flags: CGEventFlags = []) throws -> [UniChar] {
+            let down = try key(17, flags: flags)
+            down.keyboardSetUnicodeString(stringLength: 1, unicodeString: [0x0074])
+            XCTAssertNotNil(monitor.handleTapEvent(.keyDown, down))
+            _ = monitor.handleTapEvent(.keyUp, try key(17, flags: flags, down: false))
+            var count = 0, units = [UniChar](repeating: 0, count: 16)
+            down.keyboardGetUnicodeString(maxStringLength: 16, actualStringLength: &count, unicodeString: &units)
+            return Array(units.prefix(count))
+        }
+        func select() { monitor.syncSource(ru.id); monitor.layoutSelected(ru.id) }
+        XCTAssertEqual(try text(), [0x0074]) // Nothing was selected: the key is left as it is.
+        select()
+        XCTAssertEqual(try text(), [0x0435])
+        XCTAssertEqual(try text(flags: .maskShift), [0x0415])
+        XCTAssertEqual(try text(flags: .maskCommand), [0x0074])
+        now += KeyboardMonitor.settleTime
+        XCTAssertEqual(try text(), [0x0074])
+        // The user changes the layout: by a key first, then as the system reports it.
+        select()
+        let capsLock = try key(57, flags: .maskAlphaShift)
+        capsLock.type = .flagsChanged
+        _ = monitor.handleTapEvent(.flagsChanged, capsLock)
+        XCTAssertEqual(try text(), [0x0074])
+        select(); monitor.syncSource(active[0].id)
+        XCTAssertEqual(try text(), [0x0074])
+        await flush()
+    }
+
     func testPhysicalReleaseOfReplayedDownDoesNotBecomeAnExtraReplayAcknowledgement() async throws {
         let rig = Rig(layouts: try layouts())
         XCTAssertTrue(rig.monitor.beginGate(revision: rig.monitor.revision))

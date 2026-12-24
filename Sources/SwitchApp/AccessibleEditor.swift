@@ -203,33 +203,49 @@ struct AccessibleEditor {
     /// with its first line already highlighted), or the one known holds another text. The text
     /// fields of the page are asked for the word just typed: it is the field only if no other one
     /// holds that word at its caret. Never on main: the browser walks the page once for the list.
-    /// The page shows a key a moment after it was typed, and the Space that ends a word is asked
-    /// about at once, so the fields are asked again until one of them holds the word.
+    /// The Space that ends a word is asked about at once, and a page needs a moment more: it shows
+    /// the key late, and draws its suggestions anew after every key, so that the one reported may
+    /// be gone. Both are asked again until one field holds the word.
     func fieldBehind(_ token: KeyboardMonitor.Token, deadline: TimeInterval, stillValid: () -> Bool) -> AccessibleEditor? {
-        guard !standsForField, !(showsSuggestions ? holds(token) : canSelect),
-              let page = Self.webArea(of: suggestion ?? element) else { return nil }
+        guard !standsForField, !(showsSuggestions ? holds(token) : canSelect) else { return nil }
+        var reported = suggestion ?? element, fields: [AXUIElement] = [], hopeless = false
+        let end = min(deadline, ProcessInfo.processInfo.systemUptime + Self.acknowledgementTimeout)
+        let found: AccessibleEditor? = Self.eventually(until: end, stillValid: { !hopeless && stillValid() }) {
+            if fields.isEmpty {
+                switch Self.page(of: reported) {
+                case .absent: hopeless = true; return nil
+                case .gone:
+                    guard let next = Self.reportedFocus(pid: pid) else { return nil }
+                    if next.canSelect { return next }
+                    reported = next.element
+                    return nil
+                case .area(let page):
+                    fields = Self.textFields(of: page)
+                    // The field known already may be the right one that is only late.
+                    if showsSuggestions, !fields.contains(where: { CFEqual($0, element) }) { fields.append(element) }
+                    guard !fields.isEmpty else { hopeless = true; return nil }
+                }
+            }
+            let field = Self.only(fields) { field in
+                guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
+                return AccessibleEditor(element: field, pid: pid).holds(token)
+            }
+            return field.map { AccessibleEditor(element: $0, pid: pid, showsSuggestions: true, suggestion: reported) }
+        }
+        guard let found, !found.isPassword else { return nil }
+        found.remember()
+        return found
+    }
+
+    private static func textFields(of page: AXUIElement) -> [AXUIElement] {
         let query: [String: Any] = ["AXSearchKey": "AXTextFieldSearchKey", "AXDirection": "AXDirectionNext",
                                     "AXResultsLimit": 32, "AXImmediateDescendantsOnly": false]
         var raw: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(page, "AXUIElementsForSearchPredicate" as CFString,
                                                          query as CFDictionary, &raw) == .success,
-              let fields = raw as? [AXUIElement] else { return nil }
-        // The field known already may be the right one that is only late.
-        let known = showsSuggestions && !fields.contains { CFEqual($0, element) } ? [element] : []
-        guard !known.isEmpty || !fields.isEmpty else { return nil }
+              let fields = raw as? [AXUIElement] else { return [] }
         for field in fields { AXUIElementSetMessagingTimeout(field, 0.12) }
-        let end = min(deadline, ProcessInfo.processInfo.systemUptime + Self.acknowledgementTimeout)
-        let found = Self.eventually(until: end, stillValid: stillValid) {
-            Self.only(known + fields) { element in
-                guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-                return AccessibleEditor(element: element, pid: pid).holds(token)
-            }
-        }
-        guard let field = found else { return nil }
-        let editor = AccessibleEditor(element: field, pid: pid, showsSuggestions: true, suggestion: suggestion ?? element)
-        guard !editor.isPassword else { return nil }
-        editor.remember()
-        return editor
+        return fields
     }
 
     /// Asks until there is an answer, less and less often.
@@ -256,18 +272,25 @@ struct AccessibleEditor {
         return found
     }
 
-    /// The page the element is in: its web area.
-    private static func webArea(of element: AXUIElement) -> AXUIElement? {
+    private enum Page {
+        case area(AXUIElement)
+        case absent // Not a web page.
+        case gone // The page has removed the element.
+    }
+
+    /// The page the element is in: its web area. An element that is there always has a role.
+    private static func page(of element: AXUIElement) -> Page {
         var current = element
         for _ in 0..<80 {
             var role: CFTypeRef?, parent: CFTypeRef?
-            AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role)
-            if role as? String == "AXWebArea" { return current }
+            guard AXUIElementCopyAttributeValue(current, kAXRoleAttribute as CFString, &role) == .success,
+                  let role = role as? String else { return .gone }
+            if role == "AXWebArea" { return .area(current) }
             guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parent) == .success,
-                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return nil }
+                  let parent, CFGetTypeID(parent) == AXUIElementGetTypeID() else { return .absent }
             current = unsafeBitCast(parent, to: AXUIElement.self)
         }
-        return nil
+        return .absent
     }
 
     private static func reportedFocus(pid: pid_t) -> AccessibleEditor? {
